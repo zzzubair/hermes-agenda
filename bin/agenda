@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Agenda for agents other than Hermes: the same core, run from the command line.
 
+  agenda setup [--agent a,b] [--yes] [--dry-run]
+                                  wire agenda into every coding agent found on this machine
+  agenda doctor [--agent a,b]     show which agents are wired and whether each still works
+  agenda uninstall [--agent a,b] [--yes]
+                                  take agenda out of them again (items stay in the store)
   agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
-  agenda hook claude|codex|agy|copilot|cursor
+  agenda hook claude|codex|agy|copilot|cursor|gemini
                                   per-turn hook: reads the hook JSON on stdin, prints that agent's reply
   agenda hook text [SESSION] [--cwd DIR]
                                   plain due list for TS adapters (Pi, OpenCode); no SESSION = always full
@@ -63,7 +68,11 @@ def _where(d=None, state=None):
         if c:
             return core.project_of(c)
     cwd = Path.cwd().resolve()
-    return core.UNKNOWN if cwd == ROOT or ROOT in cwd.parents else core.project_of(cwd)
+    if cwd == ROOT or ROOT in cwd.parents:
+        return core.UNKNOWN
+    if state is not None and (cwd == Path.home().resolve() or cwd == Path(cwd.anchor)):
+        return core.UNKNOWN  # an MCP server started in ~ or / says nothing about where the agent works
+    return core.project_of(cwd)
 
 
 def _scope(d=None, state=None):
@@ -79,7 +88,7 @@ def _schema(state=None):
     return core.schema(coding=True, here=here)
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # MCP revisions this server speaks
 
 
@@ -171,7 +180,7 @@ def hook(host, session=None, cwd=None):
         data = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         data = {}
-    if host in ("claude", "codex"):  # same contract: snake_case input, hookSpecificOutput reply
+    if host in ("claude", "codex", "gemini"):  # same contract: snake_case input, hookSpecificOutput reply
         event = data.get("hook_event_name") or "UserPromptSubmit"
         text, fresh = core.due_now(data.get("session_id"), first_turn=event == "SessionStart", scope=_scope(data.get("cwd")))
         if text and fresh:
@@ -190,7 +199,7 @@ def hook(host, session=None, cwd=None):
                                scope=_scope((data.get("workspace_roots") or [None])[0]))
         print(json.dumps({"additional_context": text} if text else {}))
     else:
-        sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, agy, copilot, cursor, text)")
+        sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, gemini, agy, copilot, cursor, text)")
 
 
 POSITIONAL = {"add": "text", "edit": "id", "done": "id", "drop": "id", "snooze": "id", "search": "query"}
@@ -220,6 +229,30 @@ def cli(argv):
     return 1 if core.is_error(text) else 0
 
 
+def manage(what, argv):
+    """setup / doctor / uninstall, from core/install.py."""
+    inst = _load("install")
+    opts, rest = {"agents": None, "yes": False, "dry_run": False}, list(argv)
+    while rest:
+        a = rest.pop(0)
+        if a in ("--yes", "-y") and what != "doctor":
+            opts["yes"] = True
+        elif a == "--dry-run" and what == "setup":
+            opts["dry_run"] = True
+        elif a == "--agent" and rest:
+            opts["agents"] = rest.pop(0)
+        elif a.startswith("--agent="):
+            opts["agents"] = a.split("=", 1)[1]
+        else:
+            print(f"agenda {what}: unexpected argument {a!r} (agenda --help)", file=sys.stderr)
+            return 2
+    if what == "doctor":
+        return inst.doctor(opts["agents"])
+    if what == "uninstall":
+        return inst.uninstall(opts["agents"], opts["yes"])
+    return inst.setup(opts["agents"], opts["yes"], opts["dry_run"])
+
+
 def call(raw):
     try:
         text = core.handle(json.loads(raw), scope=_scope())
@@ -235,6 +268,8 @@ if __name__ == "__main__":
         print(__doc__.strip())
     elif cmd[0] == "mcp":
         mcp()
+    elif cmd[0] in ("setup", "doctor", "uninstall"):
+        sys.exit(manage(cmd[0], cmd[1:]))
     elif cmd[0] == "schema":
         print(json.dumps(_schema()))
     elif cmd[0] == "call":

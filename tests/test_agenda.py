@@ -827,6 +827,164 @@ class Projects(Store):
         self.assertIn("(personal)", r.stdout)
 
 
+FAKE_CLI = r"""#!/usr/bin/env python3
+# Stands in for `claude` / `codex`: logs each call and keeps `mcp add/remove` in the file the real CLI uses.
+import json, os, re, sys
+from pathlib import Path
+home, name, args = Path(os.environ["HOME"]), Path(sys.argv[0]).name, sys.argv[1:]
+with open(home / "calls.log", "a") as f:
+    f.write(name + " " + " ".join(args) + "\n")
+if args[:1] == ["mcp"] and name == "claude":
+    f = home / ".claude.json"
+    d = json.loads(f.read_text()) if f.exists() else {}
+    if args[1] == "add":
+        d.setdefault("mcpServers", {})["agenda"] = {"command": args[args.index("--") + 1], "args": args[args.index("--") + 2:]}
+    elif args[1] == "remove":
+        d.get("mcpServers", {}).pop("agenda", None)
+    f.write_text(json.dumps(d))
+if args[:1] == ["mcp"] and name == "codex":
+    f = home / ".codex" / "config.toml"
+    t = f.read_text() if f.exists() else ""
+    t = re.sub(r"\[mcp_servers\.agenda\]\n(?:(?!\[).*\n?)*", "", t)
+    if args[1] == "add":
+        t += '[mcp_servers.agenda]\ncommand = "%s"\nargs = ["mcp"]\n' % args[args.index("--") + 1]
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(t)
+"""
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name).resolve()
+        (self.home / "bin").mkdir()
+        for name in ("claude", "codex"):
+            (self.home / "bin" / name).write_text(FAKE_CLI)
+            (self.home / "bin" / name).chmod(0o755)
+        self.env = {"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:{os.path.dirname(sys.executable)}:/usr/bin:/bin"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def agenda(self, *args):
+        return subprocess.run([sys.executable, str(BIN), *args], capture_output=True, text=True, env=self.env,
+                              cwd=self.home, timeout=60)
+
+    def read(self, rel):
+        return json.loads((self.home / rel).read_text())
+
+    def write(self, rel, data):
+        (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.home / rel).write_text(data if isinstance(data, str) else json.dumps(data))
+
+    def ours(self, data):
+        return [h for groups in data.get("hooks", {}).values() for g in groups
+                for h in [g] + g.get("hooks", []) if "bin/agenda" in h.get("command", "")]
+
+    def test_setup_wires_found_agents_and_keeps_everything_else(self):
+        mine = {"model": "opus", "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
+        self.write(".claude/settings.json", mine)
+        self.write(".gemini/settings.json", {"theme": "dark", "mcpServers": {"other": {"command": "x"}}})
+        self.write(".codeium/windsurf/mcp_config.json", {})
+        r = self.agenda("setup", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        claude = self.read(".claude/settings.json")
+        self.assertEqual(claude["model"], "opus")
+        self.assertEqual(claude["hooks"]["UserPromptSubmit"][0], mine["hooks"]["UserPromptSubmit"][0])
+        self.assertIn(f"{BIN} hook claude", json.dumps(claude))
+        self.assertEqual(self.read(".claude.json")["mcpServers"]["agenda"]["command"], str(BIN))
+        self.assertIn("hook codex", json.dumps(self.read(".codex/hooks.json")))
+        self.assertIn('[mcp_servers.agenda]', (self.home / ".codex/config.toml").read_text())
+        gemini = self.read(".gemini/settings.json")
+        self.assertEqual((gemini["theme"], gemini["mcpServers"]["other"]), ("dark", {"command": "x"}))
+        self.assertEqual(gemini["mcpServers"]["agenda"], {"command": str(BIN), "args": ["mcp"]})
+        self.assertIn("hook gemini", json.dumps(gemini["hooks"]["BeforeAgent"]))
+        self.assertIn("agenda", self.read(".codeium/windsurf/mcp_config.json")["mcpServers"])
+        self.assertFalse((self.home / ".cursor").exists())  # not found, not touched
+        backup = self.home / ".local/state/agenda/backups/.claude__settings.json.orig"
+        self.assertEqual(json.loads(backup.read_text()), mine)
+        d = self.agenda("doctor")
+        self.assertEqual(d.returncode, 0, d.stdout)
+        self.assertRegex(d.stdout, r"claude\s+wired")
+        self.assertRegex(d.stdout, r"codex\s+wired")
+
+    def test_setup_twice_adds_nothing_twice(self):
+        self.write(".claude/settings.json", {})
+        self.agenda("setup", "--yes")
+        self.agenda("setup", "--yes")
+        self.assertEqual(len(self.ours(self.read(".claude/settings.json"))), 1)
+        self.assertEqual(len(self.ours(self.read(".codex/hooks.json"))), 1)
+
+    def test_uninstall_takes_out_only_ours(self):
+        mine = {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
+        self.write(".claude/settings.json", mine)
+        self.write(".cursor/mcp.json", {"mcpServers": {"other": {"command": "x"}}})
+        self.agenda("setup", "--yes")
+        self.assertIn("agenda", self.read(".cursor/mcp.json")["mcpServers"])
+        r = self.agenda("uninstall", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.read(".claude/settings.json"), mine)
+        self.assertNotIn("agenda", self.read(".claude.json")["mcpServers"])
+        self.assertEqual(self.read(".codex/hooks.json"), {})
+        self.assertNotIn("agenda", (self.home / ".codex/config.toml").read_text())
+        self.assertEqual(self.read(".cursor/mcp.json"), {"mcpServers": {"other": {"command": "x"}}})
+        self.assertEqual(self.read(".cursor/hooks.json"), {"version": 1})
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes").stdout)
+
+    def test_a_file_that_isnt_plain_json_is_left_alone(self):
+        self.write(".cursor/mcp.json", '{ // mine\n "mcpServers": {} }')
+        r = self.agenda("setup", "--yes", "--agent", "cursor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't plain JSON", r.stdout)
+        self.assertEqual((self.home / ".cursor/mcp.json").read_text(), '{ // mine\n "mcpServers": {} }')
+
+    def test_dry_run_and_no_terminal_change_nothing(self):
+        self.write(".claude/settings.json", {})
+        self.assertIn("UserPromptSubmit hook", self.agenda("setup", "--dry-run").stdout)
+        self.assertIn("--yes", self.agenda("setup").stdout)  # stdin isn't a terminal: asks for --yes
+        self.assertEqual(self.read(".claude/settings.json"), {})
+        self.assertFalse((self.home / "calls.log").exists())
+
+    def test_existing_plugins_are_respected(self):
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {"agenda@hermes-agenda": [{}]}})
+        self.write(".codex/config.toml", '[plugins."agenda@hermes-agenda"]\nenabled = true\n')
+        self.agenda("setup", "--yes")
+        self.assertFalse((self.home / ".claude/settings.json").exists())  # the plugin already has the hook
+        self.assertIn("hook codex", json.dumps(self.read(".codex/hooks.json")))  # Codex plugins can't carry one
+        log = self.home / "calls.log"
+        self.assertNotIn("codex mcp add", log.read_text() if log.exists() else "")  # the plugin has the tool
+        self.assertRegex(self.agenda("doctor").stdout, r"codex\s+wired\s+every turn \(tool from the plugin\)")
+        (self.home / ".codex/config.toml").write_text('[plugins."agenda@hermes-agenda"]\nenabled = true\n'
+                                                      f'[mcp_servers.agenda]\ncommand = "{BIN}"\n')
+        self.assertIn("two copies of the tool", self.agenda("doctor").stdout)
+
+    def test_doctor_notices_a_moved_clone(self):
+        self.write(".claude/settings.json", {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/gone/bin/agenda hook claude"}]}]}})
+        r = self.agenda("doctor", "--agent", "claude")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("/gone/bin/agenda, which is gone", r.stdout)
+        self.agenda("setup", "--yes", "--agent", "claude")
+        self.assertEqual(len(self.ours(self.read(".claude/settings.json"))), 1)  # the stale entry was replaced
+
+    def test_unknown_agent(self):
+        self.assertEqual(self.agenda("setup", "--agent", "nope").returncode, 2)
+
+    def test_gemini_hook_reply(self):
+        store = self.home / "store"
+        env = {**self.env, "AGENDA_DIR": str(store)}
+        subprocess.run([sys.executable, str(BIN), "add", "due soon", "--when", "+1h", "--context", "c"], env=env, cwd=self.home, check=True, capture_output=True)
+        r = subprocess.run([sys.executable, str(BIN), "hook", "gemini"], input=json.dumps(
+            {"session_id": "g", "cwd": str(self.home), "hook_event_name": "BeforeAgent"}), capture_output=True, text=True, env=env)
+        out = json.loads(r.stdout)["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "BeforeAgent")
+        self.assertIn("due soon", out["additionalContext"])
+
+    def test_mcp_started_in_home_asks_for_the_project(self):
+        r = subprocess.run([sys.executable, str(BIN), "mcp"], input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
+                           capture_output=True, text=True, env={**self.env, "AGENDA_DIR": str(self.home / "s")}, cwd=self.home)
+        self.assertIn("absolute path of your working directory", json.loads(r.stdout)["result"]["tools"][0]["description"])
+
+
 class Manifests(unittest.TestCase):
     def test_hook_commands_quote_the_plugin_root(self):
         claude = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
