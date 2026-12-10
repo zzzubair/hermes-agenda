@@ -1058,18 +1058,26 @@ FAKE_CLI = r"""#!/usr/bin/env python3
 import json, os, re, sys
 from pathlib import Path
 home, name, args = Path(os.environ["HOME"]), Path(sys.argv[0]).name, sys.argv[1:]
-with open(home / "calls.log", "a") as f:
-    f.write(name + " " + " ".join(args) + "\n")
+if args[:2] != ["mcp", "list"]:  # a question, not a change: the log is of what was done
+    with open(home / "calls.log", "a") as f:
+        f.write(name + " " + " ".join(args) + "\n")
 if args[:1] == ["mcp"] and name == "claude":
-    f = home / ".claude.json"
+    f = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json" if os.environ.get("CLAUDE_CONFIG_DIR") else home / ".claude.json"
     d = json.loads(f.read_text()) if f.exists() else {}
     if args[1] == "add":
         d.setdefault("mcpServers", {})["agenda"] = {"command": args[args.index("--") + 1], "args": args[args.index("--") + 2:]}
     elif args[1] == "remove":
         d.get("mcpServers", {}).pop("agenda", None)
     f.write_text(json.dumps(d))
+if args[:2] == ["mcp", "list"] and name == "codex":
+    # `codex mcp list --json`: Codex's own reading of its config, which the test supplies; without
+    # it this is a Codex too old to have the command
+    if "FAKE_CODEX_LIST" not in os.environ:
+        sys.exit("error: unrecognized subcommand 'list'")
+    print(os.environ["FAKE_CODEX_LIST"])
+    sys.exit(0)
 if args[:1] == ["mcp"] and name == "codex":
-    f = home / ".codex" / "config.toml"
+    f = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml"
     t = f.read_text() if f.exists() else ""
     t = re.sub(r"\[mcp_servers\.agenda\]\n(?:(?!\[).*\n?)*", "", t)
     if args[1] == "add":
@@ -1091,7 +1099,9 @@ if name == "pi":
     remote = lambda src: bool(re.match(r"(npm|git|https?|ssh):", src))
     full = lambda src: src if remote(src) else os.path.normpath(os.path.join(base, src))
     if args[:1] == ["install"]:
-        pk.append(args[1] if remote(args[1]) else os.path.relpath(args[1], base))
+        src = args[1] if remote(args[1]) else os.path.relpath(args[1], base)
+        if src not in pk:
+            pk.append(src)
     elif args[:1] == ["remove"]:
         st["pkgs"] = [p for p in pk if full(p) != args[1]]
         if len(st["pkgs"]) == len(pk):
@@ -1152,7 +1162,11 @@ if name == "copilot" and args[:1] == ["plugin"]:
                   + "\n\nRegistered marketplaces:\n  • my-hermes-agenda (Local: /somebody/elses)"
                   + ("\n  • hermes-agenda (%s)" % mk if mk else ""))
     elif rest[:1] == ["install"] and "@" not in rest[1]:
-        st["direct"] = True
+        st["direct"] = True  # it keeps its own copy of the folder
+        copy = home / ".copilot" / "installed-plugins" / "_direct" / (Path(rest[1]).name + "-c8725344")
+        (copy / "core").mkdir(parents=True, exist_ok=True)
+        if (Path(rest[1]) / "core" / "agenda.py").exists():
+            (copy / "core" / "agenda.py").write_text("")
     elif rest[:1] == ["uninstall"] and "@" not in rest[1]:
         rc = 0 if st.pop("direct", None) else 1
     elif rest[:1] == ["install"]:
@@ -1412,8 +1426,7 @@ class SetupSafety(SetupCase):
     def test_setup_repairs_what_doctor_complains_about(self):
         cmd = f"{BIN} hook claude"
         grouped = lambda c, **kw: {"hooks": [{"type": "command", "command": c, "timeout": 10, **kw}]}
-        broken = {"an unclosed quote": {"UserPromptSubmit": [grouped("'" + cmd)]},
-                  "a path that only ends like ours": {"UserPromptSubmit": [grouped("/old" + cmd)]},
+        broken = {"a path that only ends like ours": {"UserPromptSubmit": [grouped("/old" + cmd)]},
                   "the flat shape": {"UserPromptSubmit": [{"command": cmd}]},
                   "the wrong event": {"Stop": [grouped(cmd)]},
                   "a field missing": {"UserPromptSubmit": [{"hooks": [{"command": cmd}]}]},
@@ -1432,7 +1445,11 @@ class SetupSafety(SetupCase):
                   "./bin/agenda hook cursor", "/opt/robin/agenda hook claude",
                   f"{self.home}/usr/local/bin/agenda hook claude",  # another program called agenda
                   f"my-notify && {BIN} hook claude", f"{BIN} hook claude; echo done", f"{BIN} hook claude --loud",
-                  "/home/$USER/tools/bin/agenda hook claude", f"{BIN} hook text"]
+                  "/home/$USER/tools/bin/agenda hook claude", f"{BIN} hook text",
+                  f"MSG=$(my-notify); {BIN} hook claude", f"FOO=1; {BIN} hook claude", f"FOO=1&& {BIN} hook claude",
+                  f"FOO=1\n{BIN} hook claude", f"FOO=$(my-notify) {BIN} hook claude", f"FOO=`my-notify` {BIN} hook claude",
+                  f"{BIN} hook claude | tee /tmp/log", f"{BIN} hook claude > /tmp/log", f"({BIN} hook claude)",
+                  f"'{BIN} hook claude", "FOO=1; /old/clone/bin/agenda hook claude"]  # an open quote; a moved clone in a longer line
         mine = {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": c}]} for c in theirs]}}
         self.write(".claude/settings.json", mine)
         self.write(".cursor/hooks.json", {"version": 1, "hooks": {"sessionStart": [{"command": c} for c in theirs]}})
@@ -1652,10 +1669,40 @@ class SetupSafety(SetupCase):
                  '[mcp_servers.agenda.env]\nA = "b"\n': (inst.FOREIGN, False),
                  '[mcp_servers.other]\ncommand = "y"\n[features]\nagenda = true\n': (None, False),  # another table's key
                  '[ plugins . "agenda@hermes-agenda" ]\nenabled = true # yes\n': (None, True)}
-        with mock.patch.dict(sys.modules, {"tomllib": None}), mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
+        cases.update({
+            # TOML 1.1, which Codex reads and Python doesn't: an inline table over several lines
+            'mcp_servers = {\n  agenda = { command = "/usr/bin/other", args = [] }\n}\n': (inst.FOREIGN, False),
+            'mcp_servers = {\n  other = { command = "/usr/bin/other" }\n}\n': (None, False),
+            f'[[mcp_servers.agenda]]\ncommand = "{BIN}"\nargs = ["mcp"]\n': (inst.FOREIGN, False),  # an array of tables isn't a server
+            f'[mcp_servers.agenda] # see [docs]\ncommand = "{BIN}"\nargs = ["mcp"]\n[mcp_servers."my[tool]"]\ncommand = "x"\n': ("ok", False),
+            '[mcp_servers]\n[projects."/work/[id]"]\nagenda = true\n': (None, False)})
+        with mock.patch.dict(sys.modules, {"tomllib": None}), mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}), \
+                mock.patch.object(inst.shutil, "which", return_value=None):  # no Codex to ask: the reader is on its own
             for text, want in cases.items():  # as on Python 3.10, which has no tomllib
                 self.write(".codex/config.toml", text)
                 self.assertEqual((inst.Codex().server(), inst.Codex().plugin()), want, text)
+
+    def test_codex_config_only_codex_can_read(self):
+        # valid for Codex (TOML 1.1), not for Python's parser on any version: someone else's server
+        theirs = 'mcp_servers = {\n  agenda = { command = "/usr/bin/other", args = [] }\n}\n'
+        listed = lambda command, args, **env: json.dumps([{"name": "agenda", "transport": {"type": "stdio", "command": command, "args": args, "env": env or None}}])
+        for codex_says in ({}, {"FAKE_CODEX_LIST": listed("/usr/bin/other", [])}):  # an older Codex, then one that can say
+            self.write(".codex/config.toml", theirs)
+            r = self.agenda("setup", "--yes", "--agent", "codex", **codex_says)
+            self.assertEqual(r.returncode, 1, codex_says)
+            self.assertIn("isn't this one", r.stdout)
+            self.assertNotIn("mcp add", self.calls())
+            self.assertFalse((self.home / ".codex/hooks.json").exists())
+            self.assertEqual((self.home / ".codex/config.toml").read_text(), theirs)
+        ours = {"FAKE_CODEX_LIST": listed(str(BIN), ["mcp"])}  # ours, in a form only Codex reads
+        self.write(".codex/config.toml", 'mcp_servers = {\n  agenda = { command = "%s", args = ["mcp"] }\n}\n' % BIN)
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "codex", **ours).returncode, 0)
+        self.assertNotIn("mcp add", self.calls())
+        self.assertRegex(self.agenda("doctor", "--agent", "codex", **ours).stdout, r"codex\s+wired")
+        # the agenda plugin's server shows in Codex's list too: it is not a second copy in the config
+        self.write(".codex/config.toml", 'x = {\n  agenda = 1\n}\n[plugins."agenda@hermes-agenda"]\nenabled = true\n')
+        plugin = {"FAKE_CODEX_LIST": listed("/cache/agenda/bin/agenda", ["mcp"], PLUGIN_ROOT="/cache/agenda")}
+        self.assertRegex(self.agenda("doctor", "--agent", "codex", **plugin).stdout, r"codex\s+wired\s+every turn \(tool from the plugin\)")
 
     def test_agent_names(self):
         self.fake("agy")
@@ -1765,6 +1812,19 @@ class SetupPluginManagers(SetupCase):
         self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "pi").returncode, 0)
         self.assertEqual(self.cli("pi", "list").strip(), "No packages installed.")  # every way it was listed
 
+    def test_pi_same_folder_listed_twice(self):
+        self.fake("pi")
+        src = os.path.relpath(ROOT, self.home / ".pi/agent")
+        twice = lambda: self.write("pi.state.json", {"pkgs": [src, src]})  # as a plain entry beside a filtered one
+        twice()
+        self.assertIn("installed 2 times", self.agenda("doctor", "--agent", "pi").stdout)
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "pi").returncode, 0)
+        self.assertEqual(self.cli("pi", "list").split(), ["User", "packages:", src, str(ROOT)])  # `pi remove` took both: one is back
+        self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired")
+        twice()
+        self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "pi").returncode, 0)
+        self.assertEqual(self.cli("pi", "list").strip(), "No packages installed.")
+
     def test_pi_leftover_that_wont_go_is_reported(self):
         self.fake("pi")
         dst = self.clone("my-todo")
@@ -1843,6 +1903,14 @@ class SetupPluginManagers(SetupCase):
     def test_copilot(self):
         self.fake("copilot")
         self.copilot()
+
+    def test_copilot_someone_elses_plugin_called_agenda(self):
+        self.fake("copilot")
+        (self.home / "elses" / "agenda").mkdir(parents=True)
+        self.cli("copilot", "plugin", "install", str(self.home / "elses" / "agenda"))  # a direct install, and not this plugin
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+off")
+        self.agenda("setup", "--yes", "--agent", "copilot")
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+wired\s+every turn, in trusted folders\s*$")
 
     def test_copilot_without_json_output(self):
         self.fake("copilot")

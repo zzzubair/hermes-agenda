@@ -16,8 +16,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin" / "agenda"
 HOSTS = ("claude", "codex", "gemini", "cursor")  # the agents setup writes a hook for
-# One of our hook commands with a quote left open by a hand edit: nothing else may be in it.
-BROKEN = re.compile(r"""^\s*(?:[A-Za-z_]\w*=\S*\s+)*['"]?(/[^\s'"]*/bin/agenda)['"]?\s+hook\s+(?:%s)['"]?\s*$""" % "|".join(HOSTS))
 PLUGIN = "agenda@hermes-agenda"
 FOREIGN = "an `agenda` server that isn't this one"
 
@@ -204,23 +202,35 @@ def _this(path):
     return isinstance(path, str) and os.path.realpath(path) == str(BIN)
 
 
+def _words(command):
+    """A hook command as shell words, or None when it is more than one simple command (`;`, `&&`, a
+    pipe, a redirect, a second line) or can't be parsed (an open quote)."""
+    if not isinstance(command, str) or "\n" in command.strip() or "\r" in command.strip():
+        return None
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ""
+    try:
+        words = list(lex)
+    except ValueError:
+        return None
+    return None if any(w and not w.strip("();<>|&") for w in words) else words
+
+
 def _hook_bin(command):
     """The bin/agenda path in a hook command that is setup's: nothing but `<clone>/bin/agenda hook
-    <agent>`, give or take `NAME=value` settings in front. None for anything else: a plugin
-    manifest's `${ROOT}/bin/agenda`, another program called agenda, or ours inside a longer line."""
-    if not isinstance(command, str):
-        return None
-    try:
-        t = shlex.split(command)
-    except ValueError:
-        m = BROKEN.match(command)
-        return m[1] if m and _clone_bin(m[1]) else None
+    <agent>`, give or take plain `NAME=value` settings in front. None for anything else: a plugin
+    manifest's `${ROOT}/bin/agenda`, another program called agenda, ours inside a longer line, or
+    a line that runs something first (`MSG=$(notify) ...`)."""
+    t = _words(command)
     while t and re.match(r"^[A-Za-z_]\w*=", t[0]):
         t = t[1:]
-    if len(t) != 3 or t[1] != "hook" or t[2] not in HOSTS or not _clone_bin(t[0]):
+    if not t or len(t) != 3 or t[1] != "hook" or t[2] not in HOSTS or not _clone_bin(t[0]):
         return None
     quoted = shlex.quote(t[0])  # a path the shell would expand (`/home/$USER/...`) is theirs, not what setup wrote
-    return t[0] if quoted == t[0] or quoted in command else None
+    if quoted != t[0] and quoted not in command:
+        return None
+    rest = command.replace(quoted, "", 1)
+    return None if "`" in rest or "$(" in rest else t[0]
 
 
 def _is_ours(entry):
@@ -253,9 +263,8 @@ def _right(g, h, group):
         return False
     if rest(h, "command") != rest(std, "command"):
         return False
-    try:
-        have, want = shlex.split(h["command"]), shlex.split(std["command"])
-    except ValueError:
+    have, want = _words(h["command"]), shlex.split(std["command"])
+    if have is None:
         return False
     n = len(have) - len(want)
     return n >= 0 and have[n:] == want and all(re.match(r"^[A-Za-z_]\w*=", t) for t in have[:n])
@@ -643,11 +652,20 @@ def _toml_tables(text):
     tomllib; a header it can't follow has the path None."""
     tables = [([], "", [])]
     for line in text.splitlines():
-        m = re.match(r"^\s*\[\[?([^\[\]]*)\]?\]\s*(?:#.*)?$", line)
-        if m:
-            tables.append((_toml_key(m[1]), line, []))
-        else:
+        t = line.strip()
+        if not t.startswith("["):
             tables[-1][2].append(line)
+            continue
+        path = None  # `[a."b]c"] # note`: the header ends at the first `]` that leaves a key before it and nothing after
+        for m in re.finditer(r"\]", t):
+            rest = t[m.end():].strip()
+            if (not rest or rest.startswith("#")) and _toml_key(t[1:m.start()]) is not None:
+                path = _toml_key(t[1:m.start()])
+                break
+        if path is None and not re.search(r"\]\s*(?:#.*)?$", t):
+            tables[-1][2].append(line)  # `["a", "b"],` inside a longer array: not a header at all
+        else:
+            tables.append((path, line, []))  # [[an.array.of.tables]] and anything stranger: path None
     return tables
 
 
@@ -697,10 +715,12 @@ def _toml_server(text, name="agenda"):
         elif path[:2] == ["mcp_servers", name]:
             sub = True  # [mcp_servers.agenda.env]
         elif path in ([], ["mcp_servers"]):
-            for line in lines:
+            for n, line in enumerate(lines):
                 k, v = _toml_line(line)
                 k = (path + k) if k else []
-                if k[:2] == ["mcp_servers", name] or (k == ["mcp_servers"] and name in v):
+                # `mcp_servers = { ... }` may run over lines (TOML 1.1, which Codex reads): if the
+                # name shows up anywhere after it, the server may well be in there
+                if k[:2] == ["mcp_servers", name] or (k == ["mcp_servers"] and name in "\n".join([v, *lines[n + 1:]])):
                     return odd
     if body is None:
         return odd if sub else None
@@ -759,12 +779,36 @@ class Codex(Agent):
         One written in a way the 3.10 reader doesn't follow comes back as ("", []): not ours to touch."""
         data, text = self.config()
         if data is None:
-            return _toml_server(text)
+            listed = self._listed() if "agenda" in text else (None,)
+            return _toml_server(text) if listed is None else listed[0]
         servers = _obj(data.get("mcp_servers"))
         if "agenda" not in servers:
             return None
         s = _obj(servers["agenda"])
         return (s.get("command") if isinstance(s.get("command"), str) else ""), s.get("args", [])
+
+    def _listed(self):
+        """Codex's own reading of a config Python can't parse (no tomllib on 3.10, or TOML newer than
+        tomllib knows), from `codex mcp list --json`: (entry,) as entry() returns it, or None when
+        Codex can't say either."""
+        if not shutil.which("codex"):
+            return None
+        ok, out = _run("codex", "mcp", "list", "--json", timeout=60, stderr=False)
+        try:
+            data = json.loads(out) if ok else None
+        except ValueError:
+            data = None
+        if not isinstance(data, list):
+            return None
+        for s in data:
+            if isinstance(s, dict) and s.get("name") == "agenda":
+                t = _obj(s.get("transport"))
+                if "PLUGIN_ROOT" in _obj(t.get("env")):
+                    return (None,)  # the agenda plugin's own server, not one in the config
+                if t.get("type") != "stdio" or not isinstance(t.get("command"), str):
+                    return (("", []),)
+                return ((t["command"], t.get("args")),)
+        return (None,)
 
     def server(self):
         e = self.entry()
@@ -1120,9 +1164,10 @@ class Pi(Agent):
 
     def install(self):
         mine, gone, other = self._sort()
-        for folder in gone + mine[1:]:  # leftovers of a moved clone, and this one listed a second time
+        twice = len(mine) > 1  # `pi remove` takes every entry for a folder, so all go and one comes back
+        for folder in dict.fromkeys(gone + (mine if twice else [])):
             _must("pi remove", "pi", "remove", folder)
-        if mine:
+        if mine and not twice:
             return ["already installed"]
         if other:
             return [f"already installed as {other[0]}, left as is"]
@@ -1151,7 +1196,7 @@ class Pi(Agent):
 
     def remove(self):
         mine, gone, _ = self._sort()
-        for folder in mine + gone:  # Pi matches a local package by the path it was given
+        for folder in dict.fromkeys(mine + gone):  # Pi matches a local package by the path it was given
             _must("pi remove", "pi", "remove", folder)
         return []
 
