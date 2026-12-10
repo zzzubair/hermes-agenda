@@ -1120,7 +1120,9 @@ if name == "pi":
 if name == "agy" and args[:1] == ["plugin"]:
     # As the real one: it keeps a copy under ~/.gemini/config/plugins/<name>, and an install replaces
     # whatever plugin had that name.
-    copy = home / ".gemini" / "config" / "plugins" / "agenda"
+    copy = Path(os.environ.get("FAKE_AGY_DIR") or home / ".gemini" / "config" / "plugins") / "agenda"
+    if "--json" in args and os.environ.get("FAKE_AGY_OLD"):
+        sys.exit("error: unknown flag: --json")
     if args[1] == "install":
         st["on"] = True
         (copy / "core").mkdir(parents=True, exist_ok=True)
@@ -1132,6 +1134,8 @@ if name == "agy" and args[:1] == ["plugin"]:
         st["on"] = False
         if (copy / "core" / "agenda.py").exists():
             (copy / "core" / "agenda.py").unlink()
+    elif args[1] == "list" and "--json" in args:
+        print(json.dumps([{"name": "agenda", "enabled": True, "version": "1.2.0", "source": "antigravity", "path": str(copy)}] if st.get("on") else []))
     elif args[1] == "list":
         print("Installed plugins:\n- agenda (enabled, 1.2.0)\n    Source:     antigravity" if st.get("on") else "No plugins installed.")
 if name == "copilot" and args[:1] == ["plugin"]:
@@ -1259,6 +1263,10 @@ class SetupCase(unittest.TestCase):
         return [h for groups in data.get("hooks", {}).values() for g in groups
                 for h in [g] + g.get("hooks", []) if "bin/agenda" in h.get("command", "")]
 
+    def wired_once(self, *clones):
+        """Note folders as clones setup once wired, the way setup itself does."""
+        self.write(".local/state/agenda/clones", "".join(f"{c}\n" for c in clones))
+
     def inst(self):
         """core/install.py as a module, for the parts that are easier to ask directly."""
         spec = importlib.util.spec_from_file_location("agenda_install_test", ROOT / "core" / "install.py")
@@ -1346,6 +1354,7 @@ class Setup(SetupCase):
         self.assertIn("two copies of the tool", self.agenda("doctor").stdout)
 
     def test_doctor_notices_a_moved_clone(self):
+        self.wired_once("/gone")
         self.write(".claude/settings.json", {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/gone/bin/agenda hook claude"}]}]}})
         r = self.agenda("doctor", "--agent", "claude")
         self.assertEqual(r.returncode, 1)
@@ -1443,6 +1452,7 @@ class SetupSafety(SetupCase):
                   "a field missing": {"UserPromptSubmit": [{"hooks": [{"command": cmd}]}]},
                   "there twice": {"UserPromptSubmit": [grouped(cmd), grouped(cmd)]}}
         self.agenda("setup", "--yes", "--agent", "claude")  # the server is there: only the hook is in question
+        self.wired_once(ROOT, f"/old{ROOT}")
         for what, hooks in broken.items():
             self.write(".claude/settings.json", {"hooks": hooks})
             self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+(problem|partial)\s+\(hook: (?!missing)", what)
@@ -1533,6 +1543,35 @@ class SetupSafety(SetupCase):
             self.assertTrue(inst._was_ours("/old/place/hermes-agenda"))
             self.write("state/agenda/clones", "/old/place/my-todo\n")
             self.assertTrue(inst._was_ours("/old/place/my-todo"))  # setup wired it once
+
+    def test_a_moved_clone_is_followed(self):
+        dst = self.home / "share" / "my-todo"
+        for part in ("bin", "core", "adapters"):
+            shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
+        self.write(".cursor/mcp.json", {})
+        self.agenda("setup", "--yes", "--agent", "claude,cursor", bin=dst / "bin/agenda")
+        moved = dst.rename(dst.parent / "my-todo-2")
+        d = self.agenda("doctor", "--agent", "claude,cursor", bin=moved / "bin/agenda").stdout
+        self.assertEqual(d.count("which is gone"), 4, d)  # both hooks and both servers, known from setup's own note
+        self.agenda("setup", "--yes", "--agent", "claude,cursor", bin=moved / "bin/agenda")
+        self.assertEqual(self.agenda("doctor", "--agent", "claude,cursor", bin=moved / "bin/agenda").stdout.count(" wired"), 2)
+        self.assertEqual(len(self.ours(self.read(".claude/settings.json"))), 1)
+        self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"]["command"], str(moved / "bin/agenda"))
+
+    def test_another_tools_agenda_that_has_since_gone_is_not_a_moved_clone(self):
+        tool = self.home / "other-calendar/bin/agenda"  # was another program; uninstalled since, its entries left behind
+        theirs = {"command": str(tool), "args": ["mcp"]}
+        hook = {"hooks": {"sessionStart": [{"command": f"{tool} hook cursor"}]}, "version": 1}
+        self.write(".cursor/mcp.json", {"mcpServers": {"agenda": theirs}})
+        self.write(".cursor/hooks.json", hook)
+        self.write(".claude.json", {"mcpServers": {"agenda": theirs}})
+        self.assertNotIn("which is gone", self.agenda("doctor", "--agent", "claude,cursor").stdout)
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "claude,cursor").returncode, 1)
+        self.agenda("uninstall", "--yes", "--agent", "claude,cursor")
+        self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"], theirs)
+        self.assertEqual(self.read(".cursor/hooks.json"), hook)
+        self.assertEqual(self.read(".claude.json")["mcpServers"]["agenda"], theirs)
+        self.assertNotIn("mcp", self.calls())
 
     def test_their_own_settings_on_our_server_stay(self):
         self.write(".cursor/mcp.json", {"mcpServers": {"agenda": {"command": str(BIN), "args": ["mcp"], "env": {"AGENDA_DIR": "/x"}}}})
@@ -1695,7 +1734,11 @@ class SetupSafety(SetupCase):
             'plugins."agenda@hermes-agenda".enabled = true\n': (None, True),
             '[plugins]\n"agenda@hermes-agenda" = { enabled = true }\n': (None, True),
             'plugins = {\n  "agenda@hermes-agenda" = { enabled = true }\n}\n': (None, True),
-            '[plugins]\n"agenda@hermes-agenda" = { enabled = false }\n"other@x" = { enabled = true }\n': (None, False)})
+            '[plugins]\n"agenda@hermes-agenda" = { enabled = false }\n"other@x" = { enabled = true }\n': (None, False),
+            '[plugins]\n"agenda@hermes-agenda" = { "enabled" = true }\n': (None, True),
+            '[plugins]\n"agenda@hermes-agenda" = {\n  enabled = true, # on\n}\n': (None, True),
+            '[plugins]\n"agenda@hermes-agenda" = { enabled = false } # set enabled = true to turn it on\n': (None, False),
+            '[plugins."agenda@hermes-agenda"]\n"enabled" = true\n': (None, True)})
         with mock.patch.dict(sys.modules, {"tomllib": None}), mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}), \
                 mock.patch.object(inst.shutil, "which", return_value=None):  # no Codex to ask: the reader is on its own
             for text, want in cases.items():  # as on Python 3.10, which has no tomllib
@@ -1957,11 +2000,25 @@ class SetupPluginManagers(SetupCase):
 
     def test_antigravity(self):
         self.fake("agy")
-        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+off")
-        self.agenda("setup", "--yes", "--agent", "agy")
-        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+wired")
-        self.agenda("uninstall", "--yes", "--agent", "agy")
-        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+off")
+        for env in ({}, {"FAKE_AGY_OLD": "1"}, {"FAKE_AGY_DIR": str(self.home / "profile/plugins")}):  # as now; no --json; kept elsewhere
+            run = lambda *a: self.agenda(*a, "--agent", "agy", **env)
+            self.assertRegex(run("doctor").stdout, r"antigravity\s+off", env)
+            run("setup", "--yes")
+            self.assertRegex(run("doctor").stdout, r"antigravity\s+wired", env)
+            self.assertEqual(run("setup", "--yes").returncode, 0, env)
+            run("uninstall", "--yes")
+            self.assertRegex(run("doctor").stdout, r"antigravity\s+off", env)
+
+    def test_antigravity_plugins_kept_somewhere_else(self):
+        self.fake("agy")
+        env = {"FAKE_AGY_DIR": str(self.home / "profile/plugins")}  # Antigravity says where; nothing is assumed
+        (self.home / "elses" / "agenda").mkdir(parents=True)
+        subprocess.run([str(self.home / "bin/agy"), "plugin", "install", str(self.home / "elses" / "agenda")], env={**self.env, **env}, check=True)
+        self.assertRegex(self.agenda("doctor", "--agent", "agy", **env).stdout, r"antigravity\s+off\s+\(another plugin")
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "agy", **env).returncode, 1)
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "agy", **env).stdout)
+        self.assertEqual(self.calls().count("agy plugin install"), 1)  # theirs, and no other
+        self.assertNotIn("agy plugin uninstall", self.calls())
 
 
 class Manifests(unittest.TestCase):

@@ -188,13 +188,14 @@ def _write(path, data):
 
 
 def _clone_bin(path):
-    """ok when `path` is a clone's bin/agenda (directly or through a link), gone when nothing is there
-    any more, None when it's something else: not absolute, not .../bin/agenda, or another program of
-    that name (no agenda core beside it, as with /usr/local/bin/agenda)."""
+    """ok when `path` is a clone's bin/agenda (directly or through a link), gone when it was one and
+    the clone has moved away, None when it's something else: not absolute, not .../bin/agenda,
+    another program of that name (no agenda core beside it, as with /usr/local/bin/agenda), or a
+    missing file that setup never wired (another tool's, since removed)."""
     if not isinstance(path, str) or not os.path.isabs(path) or not path.endswith("/bin/agenda"):
         return None
     if not os.path.exists(path):
-        return "gone"
+        return "gone" if _was_ours(Path(path).parent.parent) else None
     return "ok" if (Path(os.path.realpath(path)).parent.parent / "core" / "agenda.py").is_file() else None
 
 
@@ -675,6 +676,28 @@ def _toml_line(line):
     return (_toml_key(k), v) if eq and not k.lstrip().startswith("#") else (None, "")
 
 
+def _toml_uncomment(text):
+    """TOML text without its comments (a # inside a string stays)."""
+    out = []
+    for line in text.splitlines():
+        quote = None
+        for i, c in enumerate(line):
+            if quote:
+                quote = None if c == quote else quote
+            elif c in "\"'":
+                quote = c
+            elif c == "#":
+                line = line[:i]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
+def _toml_on(inner):
+    """Whether the inside of an inline table sets enabled = true."""
+    return bool(re.search(r"""(?:^|[\s,])["']?enabled["']?\s*=\s*true\b""", inner))
+
+
 def _toml_strings(text):
     """The strings of a TOML array of plain strings that starts `text` (it may run over lines and
     carry comments), or None when it holds anything else."""
@@ -774,20 +797,20 @@ class Codex(Agent):
         data, text = self.config()
         if data is not None:
             return _obj(_obj(data.get("plugins")).get(PLUGIN)).get("enabled") is True
-        on = r"\benabled\s*=\s*true\b"
         for path, _, lines in _toml_tables(text):  # as a table, dotted keys or an inline table
             if path in ([], ["plugins"], ["plugins", PLUGIN]):
                 for n, line in enumerate(lines):
                     k, v = _toml_line(line)
                     k = (path + k) if k else []
-                    if k == ["plugins", PLUGIN, "enabled"] and re.match(r"^\s*true\s*(?:#.*)?$", v):
-                        return True
-                    if k == ["plugins", PLUGIN] and re.search(on, v):
-                        return True
-                    if k == ["plugins"]:  # plugins = { ... }, which may run over lines
-                        rest = "\n".join([v, *lines[n + 1:]])
-                        if re.search(re.escape(PLUGIN) + r"""["']?\s*=\s*\{[^}]*""" + on, rest):
-                            return True
+                    if k == ["plugins", PLUGIN, "enabled"]:
+                        return bool(re.match(r"^\s*true\s*(?:#.*)?$", v))
+                    rest = _toml_uncomment("\n".join([v, *lines[n + 1:]]))  # an inline table may run over lines
+                    if k == ["plugins", PLUGIN]:
+                        m = re.match(r"\s*\{([^{}]*)\}", rest)
+                        return bool(m) and _toml_on(m[1])
+                    if k == ["plugins"]:
+                        m = re.search(re.escape(PLUGIN) + r"""["']?\s*=\s*\{([^{}]*)\}""", rest)
+                        return bool(m) and _toml_on(m[1])
         return False
 
     def entry(self):
@@ -1228,20 +1251,31 @@ class Antigravity(Agent):
         return [f"`agy plugin install {_short(ROOT)}` (copies the plugin: run setup again after updating)"]
 
     def listed(self):
-        """`agy plugin list` prints `- agenda (enabled, 1.2.0)`: the state, or None when it's absent."""
-        ok, out = _run("agy", "plugin", "list", timeout=60)
-        m = re.search(r"^\s*-\s*agenda\s*\(([^)]*)\)", out, re.M) if ok else None
-        return m[1] if m else None
-
-    def ours(self):
-        """Whether the plugin Antigravity has under the name `agenda` is this one: it keeps a copy,
-        and ours has the agenda core in it. `agy plugin install` replaces a plugin of the same name
-        without asking, so someone else's `agenda` must never be installed over or uninstalled."""
-        plugins = _home() / ".gemini" / "config" / "plugins"
-        return not plugins.is_dir() or (plugins / "agenda" / "core" / "agenda.py").is_file()
+        """The plugin Antigravity has under the name `agenda`, as (state, ours), or None when there's
+        none. It keeps a copy of a plugin and says where; ours has the agenda core in it. `agy
+        plugin install` replaces a plugin of the same name without asking, so someone else's
+        `agenda` (or one whose copy can't be found and checked) is never installed over or removed."""
+        ok, out = _run("agy", "plugin", "list", "--json", timeout=60, stderr=False)
+        try:
+            data = json.loads(out) if ok else None
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            p = next((x for x in data if isinstance(x, dict) and x.get("name") == "agenda"), None)
+            if p is None:
+                return None
+            state, folder = ("enabled" if p.get("enabled") else "disabled"), p.get("path")
+        else:  # an agy without --json prints `- agenda (enabled, 1.2.0)`, and keeps plugins here
+            ok, out = _run("agy", "plugin", "list", timeout=60)
+            m = re.search(r"^\s*-\s*agenda\s*\(([^)]*)\)", out, re.M) if ok else None
+            if not m:
+                return None
+            state, folder = m[1], str(_home() / ".gemini" / "config" / "plugins" / "agenda")
+        return state, isinstance(folder, str) and Path(folder, "core", "agenda.py").is_file()
 
     def install(self):
-        if self.listed() is not None and not self.ours():
+        have = self.listed()
+        if have and not have[1]:
             raise SetupError("Antigravity already has a plugin called `agenda` that isn't this one; left as is "
                              "(remove it with `agy plugin uninstall agenda`, then run setup again)")
         _must("agy plugin install", "agy", "plugin", "install", str(ROOT))
@@ -1250,15 +1284,16 @@ class Antigravity(Agent):
     def check(self):
         if not self.found():
             return "off", "`agy` isn't on PATH"
-        state = self.listed()
-        if state is None:
+        have = self.listed()
+        if have is None:
             return "off", ""
-        if not self.ours():
+        if not have[1]:
             return "off", "another plugin called `agenda` is in the way"
-        return ("partial", "installed but disabled: `agy plugin enable agenda`") if "disabled" in state else ("wired", "")
+        return ("partial", "installed but disabled: `agy plugin enable agenda`") if "disabled" in have[0] else ("wired", "")
 
     def remove(self):
-        if self.listed() is not None and self.ours():
+        have = self.listed()
+        if have and have[1]:
             _must("agy plugin uninstall", "agy", "plugin", "uninstall", "agenda")
         return []
 
