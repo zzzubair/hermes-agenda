@@ -36,10 +36,10 @@ def _cmd(*args):
     return " ".join([shlex.quote(str(BIN)), *args])
 
 
-def _run(*argv, timeout=120, stderr=True):
+def _run(*argv, timeout=120, stderr=True, cwd=None):
     """Run an agent's own CLI. Returns (ok, output)."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
     return r.returncode == 0, (r.stdout + (r.stderr if stderr else "")).strip()
@@ -723,7 +723,12 @@ def _toml_server(text, name="agenda"):
                 if k[:2] == ["mcp_servers", name] or (k == ["mcp_servers"] and name in "\n".join([v, *lines[n + 1:]])):
                     return odd
     if body is None:
-        return odd if sub else None
+        # "No server" has to be right: a line inside a longer array can pass for a table header and
+        # hide what follows, so the name tied to mcp_servers anywhere outside a comment is enough.
+        plain = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        tied = re.search(r"""mcp_servers["']?\s*\.\s*["']?%s\b""" % re.escape(name), plain)
+        inline = re.search(r"""^\s*["']?mcp_servers["']?\s*=""", plain, re.M)
+        return odd if sub or tied or (inline and name in plain[inline.end():]) else None
     cmd = args = None
     for n, line in enumerate(body):
         k, v = _toml_line(line)
@@ -769,9 +774,20 @@ class Codex(Agent):
         data, text = self.config()
         if data is not None:
             return _obj(_obj(data.get("plugins")).get(PLUGIN)).get("enabled") is True
-        for path, _, lines in _toml_tables(text):
-            if path == ["plugins", PLUGIN]:
-                return any(k == ["enabled"] and re.match(r"^\s*true\s*(?:#.*)?$", v) for k, v in map(_toml_line, lines))
+        on = r"\benabled\s*=\s*true\b"
+        for path, _, lines in _toml_tables(text):  # as a table, dotted keys or an inline table
+            if path in ([], ["plugins"], ["plugins", PLUGIN]):
+                for n, line in enumerate(lines):
+                    k, v = _toml_line(line)
+                    k = (path + k) if k else []
+                    if k == ["plugins", PLUGIN, "enabled"] and re.match(r"^\s*true\s*(?:#.*)?$", v):
+                        return True
+                    if k == ["plugins", PLUGIN] and re.search(on, v):
+                        return True
+                    if k == ["plugins"]:  # plugins = { ... }, which may run over lines
+                        rest = "\n".join([v, *lines[n + 1:]])
+                        if re.search(re.escape(PLUGIN) + r"""["']?\s*=\s*\{[^}]*""" + on, rest):
+                            return True
         return False
 
     def entry(self):
@@ -793,7 +809,8 @@ class Codex(Agent):
         Codex can't say either."""
         if not shutil.which("codex"):
             return None
-        ok, out = _run("codex", "mcp", "list", "--json", timeout=60, stderr=False)
+        # from the top of the disk: run inside a project, Codex would add that project's own .codex/config.toml
+        ok, out = _run("codex", "mcp", "list", "--json", timeout=60, stderr=False, cwd=os.path.abspath(os.sep))
         try:
             data = json.loads(out) if ok else None
         except ValueError:
@@ -1216,7 +1233,17 @@ class Antigravity(Agent):
         m = re.search(r"^\s*-\s*agenda\s*\(([^)]*)\)", out, re.M) if ok else None
         return m[1] if m else None
 
+    def ours(self):
+        """Whether the plugin Antigravity has under the name `agenda` is this one: it keeps a copy,
+        and ours has the agenda core in it. `agy plugin install` replaces a plugin of the same name
+        without asking, so someone else's `agenda` must never be installed over or uninstalled."""
+        plugins = _home() / ".gemini" / "config" / "plugins"
+        return not plugins.is_dir() or (plugins / "agenda" / "core" / "agenda.py").is_file()
+
     def install(self):
+        if self.listed() is not None and not self.ours():
+            raise SetupError("Antigravity already has a plugin called `agenda` that isn't this one; left as is "
+                             "(remove it with `agy plugin uninstall agenda`, then run setup again)")
         _must("agy plugin install", "agy", "plugin", "install", str(ROOT))
         return []
 
@@ -1226,10 +1253,13 @@ class Antigravity(Agent):
         state = self.listed()
         if state is None:
             return "off", ""
+        if not self.ours():
+            return "off", "another plugin called `agenda` is in the way"
         return ("partial", "installed but disabled: `agy plugin enable agenda`") if "disabled" in state else ("wired", "")
 
     def remove(self):
-        _must("agy plugin uninstall", "agy", "plugin", "uninstall", "agenda")
+        if self.listed() is not None and self.ours():
+            _must("agy plugin uninstall", "agy", "plugin", "uninstall", "agenda")
         return []
 
 

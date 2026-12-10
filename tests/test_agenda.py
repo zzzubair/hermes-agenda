@@ -1074,7 +1074,8 @@ if args[:2] == ["mcp", "list"] and name == "codex":
     # it this is a Codex too old to have the command
     if "FAKE_CODEX_LIST" not in os.environ:
         sys.exit("error: unrecognized subcommand 'list'")
-    print(os.environ["FAKE_CODEX_LIST"])
+    # run inside a project, the real one adds what that project's own .codex/config.toml has
+    print(os.environ.get("FAKE_CODEX_PROJECT_LIST") if os.getcwd() != "/" and "FAKE_CODEX_PROJECT_LIST" in os.environ else os.environ["FAKE_CODEX_LIST"])
     sys.exit(0)
 if args[:1] == ["mcp"] and name == "codex":
     f = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml"
@@ -1117,10 +1118,20 @@ if name == "pi":
                 lines.append("    " + full(src))
         print("User packages:\n" + "\n".join(lines) if pk else "No packages installed.")
 if name == "agy" and args[:1] == ["plugin"]:
+    # As the real one: it keeps a copy under ~/.gemini/config/plugins/<name>, and an install replaces
+    # whatever plugin had that name.
+    copy = home / ".gemini" / "config" / "plugins" / "agenda"
     if args[1] == "install":
         st["on"] = True
+        (copy / "core").mkdir(parents=True, exist_ok=True)
+        if (Path(args[2]) / "core" / "agenda.py").exists():
+            (copy / "core" / "agenda.py").write_text("")
+        elif (copy / "core" / "agenda.py").exists():
+            (copy / "core" / "agenda.py").unlink()
     elif args[1] == "uninstall":
         st["on"] = False
+        if (copy / "core" / "agenda.py").exists():
+            (copy / "core" / "agenda.py").unlink()
     elif args[1] == "list":
         print("Installed plugins:\n- agenda (enabled, 1.2.0)\n    Source:     antigravity" if st.get("on") else "No plugins installed.")
 if name == "copilot" and args[:1] == ["plugin"]:
@@ -1675,7 +1686,16 @@ class SetupSafety(SetupCase):
             'mcp_servers = {\n  other = { command = "/usr/bin/other" }\n}\n': (None, False),
             f'[[mcp_servers.agenda]]\ncommand = "{BIN}"\nargs = ["mcp"]\n': (inst.FOREIGN, False),  # an array of tables isn't a server
             f'[mcp_servers.agenda] # see [docs]\ncommand = "{BIN}"\nargs = ["mcp"]\n[mcp_servers."my[tool]"]\ncommand = "x"\n': ("ok", False),
-            '[mcp_servers]\n[projects."/work/[id]"]\nagenda = true\n': (None, False)})
+            '[mcp_servers]\n[projects."/work/[id]"]\nagenda = true\n': (None, False),
+            # a line inside a longer array can pass for a table header: what follows it still counts
+            'foo = [\n  ["x"]\n]\nmcp_servers.agenda.command = "/usr/bin/other"\n': (inst.FOREIGN, False),
+            'foo = [\n  ["a", "b"]\n]\nmcp_servers = {\n  agenda = { command = "/usr/bin/other", args = [] }\n}\n': (inst.FOREIGN, False),
+            '# was: [mcp_servers.agenda]\n[mcp_servers.other]\ncommand = "y"\n': (None, False),
+            # the plugin switched on in the other ways TOML allows
+            'plugins."agenda@hermes-agenda".enabled = true\n': (None, True),
+            '[plugins]\n"agenda@hermes-agenda" = { enabled = true }\n': (None, True),
+            'plugins = {\n  "agenda@hermes-agenda" = { enabled = true }\n}\n': (None, True),
+            '[plugins]\n"agenda@hermes-agenda" = { enabled = false }\n"other@x" = { enabled = true }\n': (None, False)})
         with mock.patch.dict(sys.modules, {"tomllib": None}), mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}), \
                 mock.patch.object(inst.shutil, "which", return_value=None):  # no Codex to ask: the reader is on its own
             for text, want in cases.items():  # as on Python 3.10, which has no tomllib
@@ -1699,6 +1719,10 @@ class SetupSafety(SetupCase):
         self.assertEqual(self.agenda("setup", "--yes", "--agent", "codex", **ours).returncode, 0)
         self.assertNotIn("mcp add", self.calls())
         self.assertRegex(self.agenda("doctor", "--agent", "codex", **ours).stdout, r"codex\s+wired")
+        # asked from inside a project, Codex would add that project's servers: setup is about the user's own
+        self.write(".codex/config.toml", 'x = {\n  about = "agenda"\n}\n')
+        project = {"FAKE_CODEX_LIST": "[]", "FAKE_CODEX_PROJECT_LIST": listed("/usr/bin/project-agenda", [])}
+        self.assertRegex(self.agenda("doctor", "--agent", "codex", **project).stdout, r"codex\s+partial\s+\(server: missing\)")
         # the agenda plugin's server shows in Codex's list too: it is not a second copy in the config
         self.write(".codex/config.toml", 'x = {\n  agenda = 1\n}\n[plugins."agenda@hermes-agenda"]\nenabled = true\n')
         plugin = {"FAKE_CODEX_LIST": listed("/cache/agenda/bin/agenda", ["mcp"], PLUGIN_ROOT="/cache/agenda")}
@@ -1808,7 +1832,8 @@ class SetupPluginManagers(SetupCase):
         self.assertIn("installed 2 times", self.agenda("doctor", "--agent", "pi").stdout)
         self.agenda("setup", "--yes", "--agent", "pi")
         self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired")
-        self.cli("pi", "install", str(ROOT))
+        self.cli("pi", "install", str(self.home / "link"))
+        self.assertEqual(len(self.read("pi.state.json")["pkgs"]), 2)  # by its folder and through the link again
         self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "pi").returncode, 0)
         self.assertEqual(self.cli("pi", "list").strip(), "No packages installed.")  # every way it was listed
 
@@ -1915,6 +1940,20 @@ class SetupPluginManagers(SetupCase):
     def test_copilot_without_json_output(self):
         self.fake("copilot")
         self.copilot(FAKE_COPILOT_OLD="1")
+
+    def test_antigravity_someone_elses_plugin_called_agenda(self):
+        self.fake("agy")
+        (self.home / "elses" / "agenda").mkdir(parents=True)
+        self.cli("agy", "plugin", "install", str(self.home / "elses" / "agenda"))
+        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+off\s+\(another plugin")
+        before = self.calls()
+        r = self.agenda("setup", "--yes", "--agent", "agy")
+        self.assertEqual(r.returncode, 1)  # `agy plugin install` would replace theirs without a word
+        self.assertIn("isn't this one", r.stdout)
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "agy").stdout)
+        self.assertNotIn("agy plugin install", self.calls()[len(before):])
+        self.assertNotIn("agy plugin uninstall", self.calls())
+        self.assertIn("agenda (enabled", self.cli("agy", "plugin", "list"))
 
     def test_antigravity(self):
         self.fake("agy")
