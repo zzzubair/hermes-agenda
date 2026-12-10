@@ -160,10 +160,10 @@ def _writable(path):
     return real
 
 
-def _write(path, data):
-    """Write atomically, keeping a copy of the file as it was before agenda first changed it. A linked
-    config (dotfile managers) is written through the link; the file keeps its permissions; a
-    read-only file is left alone."""
+def _write(path, data=None, text=None):
+    """Write atomically (`data` as JSON, or `text` as it is), keeping a copy of the file as it was
+    before agenda first changed it. A linked config (dotfile managers) is written through the link;
+    the file keeps its permissions; a read-only file is left alone."""
     real = _writable(path)
     mode = None
     if real.exists():
@@ -179,7 +179,7 @@ def _write(path, data):
         raise SetupError(f"can't write {_short(path)}: {e.strerror or e}")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n" if text is None else text)
         if mode is None:
             mask = os.umask(0)
             os.umask(mask)
@@ -636,9 +636,12 @@ class Claude(Agent):
         if not shutil.which("claude"):
             return ["hook added; the `claude` CLI isn't on PATH, so add the server with "
                     f"`claude mcp add -s user agenda -- {shlex.quote(str(BIN))} mcp`"]
+        env = []  # `claude mcp add` writes the entry afresh: what they had set on it goes back in
+        for k, v in _obj(_obj(_obj(self._servers()).get("agenda")).get("env")).items():
+            env += ["-e", f"{k}={v}"] if isinstance(v, str) else []
         if state is not None:
             _run("claude", "mcp", "remove", "-s", "user", "agenda")
-        ok, out = _run("claude", "mcp", "add", "-s", "user", "agenda", "--", str(BIN), "mcp")
+        ok, out = _run("claude", "mcp", "add", "-s", "user", "agenda", *env, "--", str(BIN), "mcp")
         if not ok:
             raise SetupError(f"hook added, but `claude mcp add` failed: {out[-300:]}")
         return []
@@ -813,6 +816,17 @@ def _toml_server(text, name="agenda"):
     return (cmd, args or []) if cmd else odd
 
 
+def _toml_off(text, name="agenda"):
+    """`enabled = false` on the `name` MCP server, where it is written as a table of its own."""
+    for path, _, lines in _toml_tables(text):
+        if path == ["mcp_servers", name]:
+            for line in lines:
+                k, v = _toml_line(line)
+                if k == ["enabled"] and re.match(r"^\s*false\s*(?:#.*)?$", v):
+                    return True
+    return False
+
+
 class Codex(Agent):
     """Codex loads no hooks from plugins, but does load its own hooks.json: that's what gives it the
     per-turn list. Its user-config MCP servers start in the project folder, so the tool knows it."""
@@ -863,7 +877,7 @@ class Codex(Agent):
         One written in a way the 3.10 reader doesn't follow comes back as ("", []): not ours to touch."""
         data, text = self.config()
         if data is None:
-            listed = self._listed() if "agenda" in text else (None,)
+            listed = self._listed() if "agenda" in text else (None, False)
             return _toml_server(text) if listed is None else listed[0]
         servers = _obj(data.get("mcp_servers"))
         if "agenda" not in servers:
@@ -871,10 +885,18 @@ class Codex(Agent):
         s = _obj(servers["agenda"])
         return (s.get("command") if isinstance(s.get("command"), str) else ""), s.get("args", [])
 
+    def off(self):
+        """The `agenda` server is there but switched off (`enabled = false`): Codex doesn't start it."""
+        data, text = self.config()
+        if data is None:
+            listed = self._listed() if "agenda" in text else (None, False)
+            return _toml_off(text) if listed is None else listed[1]
+        return _obj(_obj(data.get("mcp_servers")).get("agenda")).get("enabled") is False
+
     def _listed(self):
         """Codex's own reading of a config Python can't parse (no tomllib on 3.10, or TOML newer than
-        tomllib knows), from `codex mcp list --json`: (entry,) as entry() returns it, or None when
-        Codex can't say either."""
+        tomllib knows), from `codex mcp list --json`: (entry as entry() returns it, switched off),
+        or None when Codex can't say either."""
         if not shutil.which("codex"):
             return None
         # from the top of the disk: run inside a project, Codex would add that project's own .codex/config.toml
@@ -888,15 +910,67 @@ class Codex(Agent):
         for s in data:
             if isinstance(s, dict) and s.get("name") == "agenda":
                 t = _obj(s.get("transport"))
-                root = _obj(t.get("env")).get("PLUGIN_ROOT")
+                root, cmd = _obj(t.get("env")).get("PLUGIN_ROOT"), t.get("command")
                 kept = os.path.realpath(self.dir() / "plugins") + os.sep  # where Codex keeps the plugins it installed
-                if isinstance(root, str) and os.path.realpath(root).startswith(kept) \
-                        and isinstance(t.get("command"), str) and os.path.realpath(t["command"]).startswith(kept):
-                    return (None,)  # the agenda plugin's own server, not one in the config
-                if t.get("type") != "stdio" or not isinstance(t.get("command"), str):
-                    return (("", []),)
-                return ((t["command"], t.get("args")),)
-        return (None,)
+                # the agenda plugin's own server, not one in the config: Codex's copy of this plugin, running itself
+                if isinstance(root, str) and isinstance(cmd, str) and os.path.realpath(root).startswith(kept) \
+                        and Path(root, "core", "agenda.py").is_file() \
+                        and os.path.realpath(cmd) == os.path.realpath(Path(root, "bin", "agenda")):
+                    return None, False
+                if t.get("type") != "stdio" or not isinstance(cmd, str):
+                    return ("", []), False
+                return (cmd, t.get("args")), s.get("enabled") is False
+        return None, False
+
+    def _retouch(self, texts, want, good):
+        """Change config.toml by hand, where `codex mcp add` would write the entry afresh and drop what
+        else it holds (an env, a timeout). `texts(text)` gives candidate new texts; one is kept only
+        when the file then reads exactly as before but for `want` (or, where Python can't parse it,
+        when `good()` holds afterwards). True when one was kept; otherwise the file is as it was."""
+        f = self.dir() / "config.toml"
+        data, text = self.config()
+        if data is not None:
+            import copy, tomllib
+            goal = copy.deepcopy(data)
+            want(goal["mcp_servers"]["agenda"])
+            for t in texts(text):
+                try:
+                    same = tomllib.loads(t) == goal
+                except ValueError:
+                    same = False
+                if same:
+                    _write(f, text=t)
+                    return True
+            return False
+        tried = False
+        for t in texts(text):
+            _write(f, text=t)
+            tried = True
+            if good():
+                return True
+        if tried:
+            _write(f, text=text)
+        return False
+
+    def _repoint(self, old):
+        """A clone that moved: put this one's path where the old one stood."""
+        new = json.dumps(str(BIN), ensure_ascii=False)
+
+        def texts(text):
+            for q in (json.dumps(old, ensure_ascii=False), f"'{old}'"):
+                for m in re.finditer(re.escape(q), text):
+                    yield text[:m.start()] + new + text[m.end():]
+
+        def good():
+            e = self.entry()
+            return bool(e) and _server_state(*e) == "ok" and _this(e[0])
+        return self._retouch(texts, lambda s: s.__setitem__("command", str(BIN)), good)
+
+    def _switch_on(self):
+        def texts(text):
+            for m in re.finditer(r"\benabled(\s*=\s*)false\b", text):  # whichever of these is the server's
+                yield text[:m.start()] + "enabled" + m[1] + "true" + text[m.end():]
+        return self._retouch(texts, lambda s: s.__setitem__("enabled", True), lambda: not self.off())
 
     def server(self):
         e = self.entry()
@@ -910,7 +984,13 @@ class Codex(Agent):
 
     def plan(self):
         steps = [f"add a {self.EVENT} hook to {_short(self.hooks())}"]
-        steps.append("nothing for the tool: the agenda plugin provides it" if self.plugin() else "`codex mcp add agenda`")
+        if self.plugin():
+            steps.append("nothing for the tool: the agenda plugin provides it")
+        elif self.server() in (None, FOREIGN):
+            steps.append("`codex mcp add agenda`")
+        else:
+            steps += [] if _this(self.entry()[0]) else [f"point the `agenda` server in {_short(self.dir() / 'config.toml')} at this clone"]
+            steps += [f"switch the `agenda` server back on in {_short(self.dir() / 'config.toml')}"] if self.off() else []
         return steps
 
     def install(self):
@@ -923,7 +1003,10 @@ class Codex(Agent):
         trust = "start Codex once and trust the agenda hook when it asks (until then `codex exec` skips it)"
         if plugin:
             return ["the tool comes from the agenda plugin", trust]
-        if state == "ok" and _this(entry[0]):
+        if state is not None and (_this(entry[0]) or self._repoint(entry[0])):  # what else the entry holds stays
+            if self.off() and not self._switch_on():
+                raise SetupError(f"hook added, but the `agenda` server is switched off in {_short(self.dir() / 'config.toml')} "
+                                 "(`enabled = false`): switch it on there")
             return [trust]
         if not shutil.which("codex"):
             return [f"hook added; the `codex` CLI isn't on PATH, so add the server with `codex mcp add agenda -- {shlex.quote(str(BIN))} mcp`"]
@@ -942,7 +1025,10 @@ class Codex(Agent):
             state, detail = _state({"hook": parts["hook"]})
             return (state, "tool from the plugin") if state == "wired" else (
                 ("partial", "the plugin gives the tool, but there's no hook: run setup") if state == "off" else (state, detail))
-        return _state(parts)
+        state, detail = _state(parts)
+        if state == "wired" and self.off():
+            return "partial", f"the `agenda` server is switched off (`enabled = false` in {_short(self.dir() / 'config.toml')}): run setup again"
+        return state, detail
 
     def has(self):
         return _has(self._parts())

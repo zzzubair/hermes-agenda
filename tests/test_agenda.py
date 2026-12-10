@@ -1066,6 +1066,9 @@ if args[:1] == ["mcp"] and name == "claude":
     d = json.loads(f.read_text()) if f.exists() else {}
     if args[1] == "add":
         d.setdefault("mcpServers", {})["agenda"] = {"command": args[args.index("--") + 1], "args": args[args.index("--") + 2:]}
+        flags = args[:args.index("--")]  # as the real one: the entry is written afresh, with only the env passed now
+        env = dict(flags[i + 1].split("=", 1) for i, a in enumerate(flags) if a == "-e")
+        d["mcpServers"]["agenda"].update({"env": env} if env else {})
     elif args[1] == "remove":
         d.get("mcpServers", {}).pop("agenda", None)
     f.write_text(json.dumps(d))
@@ -1080,7 +1083,7 @@ if args[:2] == ["mcp", "list"] and name == "codex":
 if args[:1] == ["mcp"] and name == "codex":
     f = Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml"
     t = f.read_text() if f.exists() else ""
-    t = re.sub(r"\[mcp_servers\.agenda\]\n(?:(?!\[).*\n?)*", "", t)
+    t = re.sub(r"\[mcp_servers\.agenda(?:\.\w+)?\]\n(?:(?!\[).*\n?)*", "", t)  # the entry and its env, as the real one
     if args[1] == "add":
         t += '[mcp_servers.agenda]\ncommand = "%s"\nargs = %s\n' % (args[args.index("--") + 1], json.dumps(args[args.index("--") + 2:]))
     f.parent.mkdir(exist_ok=True)
@@ -1562,6 +1565,50 @@ class SetupSafety(SetupCase):
             shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
         return dst
 
+    def test_a_moved_clone_keeps_what_they_set_on_the_server(self):
+        dst = self.clone("my-todo")
+        self.agenda("setup", "--yes", "--agent", "claude,codex", bin=dst / "bin/agenda")
+        config = self.home / ".codex/config.toml"
+        for quote in '"', "'":
+            mine = ('[mcp_servers.agenda]\ncommand = %s%s%s  # the list\nargs = ["mcp"]\nstartup_timeout_sec = 99\n\n'
+                    '[mcp_servers.agenda.env]\nAGENDA_DIR = "/data/agenda"\n' % (quote, dst / "bin/agenda", quote))
+            config.write_text(mine)
+            data = self.read(".claude.json")
+            data["mcpServers"]["agenda"]["env"] = {"AGENDA_DIR": "/data/agenda", "TZ": "Europe/London"}
+            self.write(".claude.json", data)
+            was, dst = dst, dst.rename(dst.parent / (dst.name + "-moved"))
+            log = self.calls()
+            r = self.agenda("setup", "--yes", "--agent", "claude,codex", bin=dst / "bin/agenda")
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("point the `agenda` server in ~/.codex/config.toml at this clone", r.stdout)
+            self.assertEqual(config.read_text(), mine.replace(f"{quote}{was}/bin/agenda{quote}", f'"{dst}/bin/agenda"'))
+            self.assertNotIn("codex mcp", self.calls()[len(log):])  # the entry is repointed, not written afresh
+            self.assertEqual(self.read(".claude.json")["mcpServers"]["agenda"],
+                             {"command": f"{dst}/bin/agenda", "args": ["mcp"], "env": {"AGENDA_DIR": "/data/agenda", "TZ": "Europe/London"}})
+            self.assertEqual(self.agenda("doctor", "--agent", "claude,codex", bin=dst / "bin/agenda").stdout.count(" wired"), 2)
+
+    def test_a_codex_server_that_is_switched_off(self):
+        other = '[mcp_servers.other]\ncommand = "/usr/bin/other"\nenabled = false  # theirs, stays off\n\n'
+        mine = other + '[mcp_servers.agenda]\ncommand = "%s"\nargs = ["mcp"]\nenabled = false\ntool_timeout_sec = 5\n' % BIN
+        forms = [mine]
+        if sys.version_info >= (3, 11):  # the 3.10 reader takes an inline entry for someone else's
+            forms.append(other + '[mcp_servers]\nagenda = { command = "%s", args = ["mcp"], enabled = false }\n' % BIN)
+        for text in forms:
+            self.write(".codex/config.toml", text)
+            (self.home / ".codex/hooks.json").unlink(missing_ok=True)
+            self.agenda("setup", "--yes", "--agent", "codex", FAKE_FAIL="nothing")
+            self.write(".codex/config.toml", text)
+            d = self.agenda("doctor", "--agent", "codex")
+            self.assertEqual(d.returncode, 1)
+            self.assertRegex(d.stdout, r"codex\s+partial\s+\(the `agenda` server is switched off")
+            r = self.agenda("setup", "--yes", "--agent", "codex")
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("switch the `agenda` server back on", r.stdout)
+            on = text[:len(other)] + text[len(other):].replace("enabled = false", "enabled = true")
+            self.assertEqual((self.home / ".codex/config.toml").read_text(), on)
+            self.assertRegex(self.agenda("doctor", "--agent", "codex").stdout, r"codex\s+wired")
+        self.assertNotIn("codex mcp", self.calls())
+
     def test_a_moved_clone_reached_through_their_link(self):
         dst = self.clone("my-todo")
         (self.home / ".local/bin").mkdir(parents=True)
@@ -1822,6 +1869,22 @@ class SetupSafety(SetupCase):
         plugin = {"FAKE_CODEX_LIST": listed(str(cache / "bin/agenda"), ["mcp"], PLUGIN_ROOT=str(cache))}
         self.assertRegex(self.agenda("doctor", "--agent", "codex", **plugin).stdout, r"codex\s+wired\s+every turn \(tool from the plugin\)")
         self.assertNotIn("in the way", self.agenda("doctor", "--agent", "codex", **plugin).stdout)
+        # nor is it one when the config doesn't show the plugin (switched on in a way this reader misses)
+        self.write(".codex/config.toml", 'x = {\n  agenda = 1\n}\n')
+        for part in ("bin", "core"):
+            shutil.copytree(ROOT / part, cache / part, ignore=shutil.ignore_patterns("__pycache__"))
+        self.assertRegex(self.agenda("doctor", "--agent", "codex", **plugin).stdout, r"codex\s+partial\s+\(server: missing\)")
+        # another plugin in Codex's folder that serves something called agenda is someone else's
+        cal = self.home / ".codex/plugins/cache/other-market/calendar/1.0"
+        cal.mkdir(parents=True)
+        (cal / "server").write_text("#!/bin/sh\n")
+        theirs = 'x = {\n  y = 1\n}\n[mcp_servers.agenda]\ncommand = "%s"\nargs = ["--calendar"]\n[mcp_servers.agenda.env]\nPLUGIN_ROOT = "%s"\n' % (cal / "server", cal)
+        self.write(".codex/config.toml", theirs)
+        calendar = {"FAKE_CODEX_LIST": listed(str(cal / "server"), ["--calendar"], PLUGIN_ROOT=str(cal))}
+        r = self.agenda("setup", "--yes", "--agent", "codex", **calendar)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't this one", r.stdout)
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), theirs)
         # someone else's server that happens to set PLUGIN_ROOT is not that plugin
         theirs = 'mcp_servers = {\n  agenda = { command = "/bin/echo", args = ["x"], env = { PLUGIN_ROOT = "/opt/other-calendar" } }\n}\n'
         self.write(".codex/config.toml", theirs)

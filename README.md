@@ -60,7 +60,8 @@ It only adds its own entries, and everything else in those files stays as it was
 - A file setup can't safely edit is left alone with a note: one that isn't plain JSON (comments, say), one that is read-only, or one whose `hooks` isn't shaped as expected. Nothing is half done: every file for an agent is checked before any is written.
 - An MCP server already called `agenda` that isn't this one (another tool's, or another program named `agenda`) is never replaced or removed.
 - A hook counts as setup's only when it is exactly what setup writes: `<clone>/bin/agenda hook <agent>` and nothing else on the line. A plugin's own agenda hook, or a longer command of yours that happens to call agenda, is never changed or removed.
-- An agent that already has agenda from its plugin manager is left as it is, and `uninstall` doesn't remove that install. The exception is Codex, whose plugins can't carry hooks, so setup adds just the hook.
+- An agent that already has agenda from its plugin manager is left as it is, and `uninstall` doesn't remove that install. The exception is Codex, whose plugins can't carry hooks, so setup adds just the hook. Pi and Antigravity are different: their plugin manager is the only way in, so `pi install <clone>` or `agy plugin install <clone>` run by hand is the same thing setup does, and `uninstall` removes it.
+- When setup repairs a server entry (a moved clone, a Codex server switched off with `enabled = false`), what else you set on it stays, such as an `env` or a timeout.
 - Running setup again changes nothing that is already right.
 - Setup notes the clones it has wired in `~/.local/state/agenda/clones`, which is how a moved clone's old entries are known to be its own. Without that note, an entry pointing at a missing folder is left alone and `doctor` points it out for you to remove.
 
