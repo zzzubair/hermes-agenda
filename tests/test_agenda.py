@@ -1,5 +1,5 @@
 """Regression tests for the shared core and bin/agenda. Stdlib only: python3 -m unittest discover tests"""
-import importlib.util, json, os, stat, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -638,7 +638,8 @@ class Runner(Store):
         self.assertEqual(self.run_bin("add", "x", "--when", "+1h", "--context", "c").returncode, 0)
 
     def test_call_exit_codes(self):
-        self.assertEqual(self.run_bin("call", '{"action": "list"}').returncode, 0)
+        self.assertEqual(self.run_bin("call", '{"action": "list", "project": "personal"}').returncode, 0)
+        self.assertEqual(self.run_bin("call", '{"action": "list"}').returncode, 1)  # in the plugin folder: project unknown
         self.assertEqual(self.run_bin("call", '{"action": "done", "id": "zzzz"}').returncode, 1)
         self.assertEqual(self.run_bin("call", "{").returncode, 1)
 
@@ -674,8 +675,8 @@ class Projects(Store):
         self.A, self.B = self.core.project_of(self.a), self.core.project_of(self.b)
 
     def test_project_is_the_repo_by_remote_else_folder(self):
-        self.assertEqual(self.A, ("project", "github.com/me/alpha", "Alpha"))
-        self.assertEqual(self.B, ("project", str(self.b), "beta"))
+        self.assertEqual(self.A, ("project", "github.com/me/alpha", "Alpha", str(self.a)))
+        self.assertEqual(self.B[:3], ("project", str(self.b), "beta"))
         self.assertEqual(self.core.project_of(self.a / "src"), self.A)  # a subfolder is the same project
         clone = Path(self.tmp.name).resolve() / "elsewhere" / "alpha-copy"
         clone.mkdir(parents=True)
@@ -688,7 +689,7 @@ class Projects(Store):
         self.assertEqual(self.core.project_of(wt), self.B)  # a worktree is its repo
         plain = Path(self.tmp.name).resolve() / "notes"
         plain.mkdir()
-        self.assertEqual(self.core.project_of(plain), ("project", str(plain), "notes"))
+        self.assertEqual(self.core.project_of(plain)[:3], ("project", str(plain), "notes"))
         for none in (Path.home(), "/", Path(self.tmp.name) / "missing"):
             self.assertEqual(self.core.project_of(none), self.core.PERSONAL)
 
@@ -795,12 +796,12 @@ class Projects(Store):
         msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
                  "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                {"jsonrpc": "2.0", "id": "agenda-roots", "result": {"roots": [{"uri": f"file://{self.a}", "name": "a"}]}},
+                {"jsonrpc": "2.0", "id": "agenda-roots-1", "result": {"roots": [{"uri": f"file://{self.a}", "name": "a"}]}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                  "params": {"name": "agenda", "arguments": {"action": "add", "text": "via mcp", "when": "+1h", "context": "c"}}}]
         r = self.run_bin("mcp", stdin="\n".join(json.dumps(m) for m in msgs) + "\n")
         out = [json.loads(l) for l in r.stdout.splitlines()]
-        self.assertEqual(out[1], {"jsonrpc": "2.0", "id": "agenda-roots", "method": "roots/list"})
+        self.assertEqual(out[1], {"jsonrpc": "2.0", "id": "agenda-roots-1", "method": "roots/list"})
         self.assertIn("to Alpha", out[2]["result"]["content"][0]["text"])
         self.assertEqual(self.items()[0]["project"], "github.com/me/alpha")
 
@@ -821,10 +822,153 @@ class Projects(Store):
         self.assertNotIn("absolute path", roots)
         self.assertNotIn("absolute path", self.core.SCHEMA["description"])  # Hermes: personal, by name
 
-    def test_mcp_in_its_own_plugin_folder_is_personal(self):
-        r = subprocess.run([sys.executable, str(BIN), "call", '{"action": "add", "text": "x", "when": "+1h", "context": "c"}'],
-                           cwd=ROOT, capture_output=True, text=True, env=self.env)
-        self.assertIn("(personal)", r.stdout)
+    ADD = {"action": "add", "text": "x", "when": "+1h", "context": "c"}
+
+    def test_a_tool_that_cant_tell_the_project_asks_for_it(self):
+        def call(args):
+            return subprocess.run([sys.executable, str(BIN), "call", json.dumps(args)], cwd=ROOT, capture_output=True, text=True, env=self.env)
+        r = call(self.ADD)  # in its own plugin folder, as Codex starts it: nothing says where the agent works
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pass `project`", r.stdout)
+        self.assertFalse((self.dir / "open.json").exists())  # not quietly filed under personal
+        self.assertIn("to Alpha", call({**self.ADD, "project": str(self.a)}).stdout)
+        self.assertIn("(personal)", call({**self.ADD, "project": "personal"}).stdout)
+        iid = self.items()[0]["id"]
+        self.assertIn("done", call({"action": "done", "id": iid}).stdout)  # ids need no project
+
+    def rpc(self, msgs, cwd=None, env=None):
+        r = subprocess.run([sys.executable, str(BIN), "mcp"], input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                           capture_output=True, text=True, env=env or self.env, cwd=cwd or ROOT, timeout=30)
+        self.assertEqual(r.stderr, "")
+        return [json.loads(l) for l in r.stdout.splitlines()]
+
+    INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}}}
+    READY = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+    def tool(self, n=2, **args):
+        return {"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "agenda", "arguments": {**self.ADD, **args}}}
+
+    def roots(self, *uris, n=1):
+        return {"jsonrpc": "2.0", "id": f"agenda-roots-{n}", "result": {"roots": [{"uri": u} for u in uris]}}
+
+    def test_roots_that_never_come_or_make_no_sense_dont_file_items_as_personal(self):
+        for reply in ([], [self.roots()], [{"jsonrpc": "2.0", "id": "agenda-roots-1", "result": {"roots": 123}}],
+                      [{"jsonrpc": "2.0", "id": "agenda-roots-1", "error": {"code": -1, "message": "no"}}],
+                      [self.roots("vscode-remote://ssh-remote+box/repo")]):
+            out = self.rpc([self.INIT, self.READY, *reply, self.tool()])
+            self.assertIn("pass `project`", out[-1]["result"]["content"][0]["text"], reply)
+            self.assertTrue(out[-1]["result"]["isError"])
+        self.assertFalse((self.dir / "open.json").exists())
+
+    def test_roots_details(self):
+        spaced = self.a.parent / "my repo"
+        spaced.mkdir()
+        out = self.rpc([self.INIT, self.READY, self.roots("vscode-remote://box/x", "file://" + str(spaced).replace(" ", "%20")), self.tool()])
+        self.assertIn("to my repo", out[-1]["result"]["content"][0]["text"])  # the first root that is a real folder
+        out = self.rpc([self.INIT, self.READY, self.roots(f"file://localhost{self.a}"),
+                        {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}, self.roots(f"file://{self.b}", n=2), self.tool()])
+        self.assertEqual([m["id"] for m in out if m.get("method") == "roots/list"], ["agenda-roots-1", "agenda-roots-2"])
+        self.assertIn("to beta", out[-1]["result"]["content"][0]["text"])
+
+    def test_a_batch_still_asks_for_roots(self):
+        init = json.loads(json.dumps(self.INIT))
+        init["params"]["protocolVersion"] = "2025-03-26"
+        r = subprocess.run([sys.executable, str(BIN), "mcp"], capture_output=True, text=True, env=self.env, cwd=ROOT,
+                           input=json.dumps(init) + "\n" + json.dumps([self.READY, {"jsonrpc": "2.0", "id": 2, "method": "ping"}]) + "\n")
+        out = [json.loads(l) for l in r.stdout.splitlines()]
+        self.assertEqual(out[1], [{"jsonrpc": "2.0", "id": 2, "result": {}}])
+        self.assertEqual(out[2]["method"], "roots/list")
+
+    def test_a_project_setting_that_says_nothing_doesnt_hide_the_real_one(self):
+        for bogus in ("${workspaceFolder}", str(self.a / "gone"), str(Path.home())):
+            out = self.rpc([self.INIT, self.READY, self.roots(f"file://{self.a}"), self.tool()],
+                           env={**self.env, "AGENDA_PROJECT": bogus})
+            self.assertIn("to Alpha", out[-1]["result"]["content"][0]["text"], bogus)
+        out = self.rpc([self.INIT, self.tool()], cwd=self.b, env={**self.env, "AGENDA_PROJECT": "${workspaceFolder}"})
+        self.assertIn("to beta", out[-1]["result"]["content"][0]["text"])  # falls back to where the server runs
+
+    def test_hooks_survive_odd_input(self):
+        self.add("alpha task", scope=self.A)
+        for raw in ("null", "[]", "7", '"x"'):
+            r = self.run_bin("hook", "claude", stdin=raw)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), raw)
+        r = self.run_bin("hook", "agy", stdin=json.dumps({"conversationId": "c", "workspacePaths": str(self.a)}))
+        self.assertIn("alpha task", r.stdout)  # a folder sent as a plain string, not a list
+        r = self.run_bin("hook", "gemini", stdin=json.dumps({"session_id": "g", "cwd": str(self.a)}))
+        self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["hookEventName"], "BeforeAgent")
+
+    def test_a_name_first_used_in_hermes_and_the_repo_are_one_project(self):
+        self.add("from hermes", project="Alpha")
+        self.add("from the agent", scope=self.A)
+        for name in ("Alpha", "alpha", "github.com/me/alpha"):
+            out = self.core.handle({"action": "list", "project": name})
+            self.assertIn("from hermes", out, name)
+            self.assertIn("from the agent", out, name)
+        self.assertIn("Projects: Alpha 2 open", self.core.handle({"action": "list"}))
+        self.assertIn("to Alpha", self.core.handle({**self.ADD, "project": "Alpha"}))
+        self.assertEqual(self.items()[-1]["project"], "github.com/me/alpha")
+
+    def test_a_repo_that_gains_a_remote_keeps_its_items(self):
+        self.add("before the remote", scope=self.B)
+        git(self.b, "remote", "add", "origin", "https://example.com/me/beta.git")
+        now = self.core.project_of(self.b)
+        self.assertEqual((now.key, now.alt), ("example.com/me/beta", str(self.b)))
+        self.assertIn("before the remote", self.core.handle({"action": "list"}, scope=now))
+        self.assertIn("before the remote", self.core.due_now("s", scope=now)[0])
+        self.add("after the remote", scope=now)  # a write moves the old items onto the remote's key
+        self.assertEqual({i["project"] for i in self.items()}, {"example.com/me/beta"})
+        out = self.core.handle({"action": "list", "project": "beta"})
+        self.assertIn("before the remote", out)
+        self.assertIn("after the remote", out)
+
+    def test_a_folder_that_is_gone_still_names_its_list(self):
+        plain = Path(self.tmp.name).resolve() / "scratch"
+        plain.mkdir()
+        self.add("left behind", scope=self.core.project_of(plain))
+        plain.rmdir()
+        self.assertIn("left behind", self.core.handle({"action": "list", "project": str(plain)}))
+        self.assertTrue(self.core.handle({"action": "list", "project": "/no/such/dir"}).startswith("error"))
+
+    def test_remote_forms(self):
+        key = self.core._remote_key
+        same = ["git@host.com:org/repo.git", "git@host.com:/org/repo.git", "ssh://git@host.com/org/repo.git",
+                "https://host.com/org/repo", "https://user@Host.com:8443/org/Repo.GIT/"]
+        self.assertEqual({key(u) for u in same}, {"host.com/org/repo"})
+        self.assertEqual(key("C:/work/repo"), "C:/work/repo")  # a drive letter isn't a host
+        self.assertEqual(key("file:///srv/git/repo.git"), "/srv/git/repo")
+        self.assertNotEqual(key("../upstream", "/a/one"), key("../upstream", "/b/two"))  # relative to each repo
+        (self.b / ".git" / "config").write_text('[remote "origin"]\n\turl = "https://github.com/me/Quoted.git" ; mine\n')
+        self.assertEqual(self.core.project_of(self.b)[:3], ("project", "github.com/me/quoted", "Quoted"))
+        (self.b / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/me/plain.git # mine\n')
+        self.assertEqual(self.core.project_of(self.b).key, "github.com/me/plain")
+
+    def test_worktrees_of_a_bare_repo_are_one_project(self):
+        base = Path(self.tmp.name).resolve()
+        git(self.b, "commit", "-q", "--allow-empty", "-m", "x")
+        git(base, "clone", "-q", "--bare", str(self.b), "bare.git")
+        git(base / "bare.git", "remote", "remove", "origin")
+        git(base / "bare.git", "worktree", "add", "-q", str(base / "wt1"))
+        git(base / "bare.git", "worktree", "add", "-q", "-b", "two", str(base / "wt2"))
+        one, two = self.core.project_of(base / "wt1"), self.core.project_of(base / "wt2")
+        self.assertEqual(one, two)
+        self.assertEqual(one[:3], ("project", str(base / "bare.git"), "bare"))
+        self.assertEqual(self.core.project_of(base / "bare.git"), one)
+
+    def test_a_repo_called_personal_can_still_be_asked_for(self):
+        odd = Path(self.tmp.name).resolve() / "work" / "personal"
+        odd.mkdir()
+        git(odd, "init", "-q")
+        git(odd, "remote", "add", "origin", "https://github.com/me/personal.git")
+        self.add("in the odd repo", scope=self.core.project_of(odd))
+        self.add("alpha task", scope=self.A)
+        twin = self.core.Scope("project", "github.com/you/alpha", "alpha")
+        self.add("twin task", scope=twin)
+        out = self.core.handle({"action": "list"})
+        self.assertIn("github.com/me/personal 1", out)  # shown by key: `personal` would mean the personal list
+        self.assertIn("github.com/me/alpha 1", out)     # two repos share a name: keys tell them apart
+        self.assertIn("in the odd repo", self.core.handle({"action": "list", "project": "github.com/me/personal"}))
+        iid = self.items()[1]["id"]
+        self.assertTrue(self.core.handle({"action": "done", "id": iid, "project": "alpha"}).startswith("done"))  # an unclear name doesn't block an id
 
 
 FAKE_CLI = r"""#!/usr/bin/env python3
@@ -850,10 +994,45 @@ if args[:1] == ["mcp"] and name == "codex":
         t += '[mcp_servers.agenda]\ncommand = "%s"\nargs = ["mcp"]\n' % args[args.index("--") + 1]
     f.parent.mkdir(exist_ok=True)
     f.write_text(t)
+state = home / (name + ".state.json")  # the plugin managers below keep their state here
+st = json.loads(state.read_text()) if state.exists() else {}
+if name == "pi":  # `pi list` prints a section per level; under each source, the folder it resolved to
+    pk = st.setdefault("pkgs", [])
+    if args[:1] == ["install"]:
+        pk.append([args[1], args[1] if args[1].startswith("/") else str(home / ".pi/git" / args[1].split(":")[-1])])
+    elif args[:1] == ["remove"]:
+        st["pkgs"] = [p for p in pk if p[0] != args[1]]
+    elif args[:1] == ["list"]:
+        print("User packages:\n" + "\n".join(f"  {s}\n    {d}" for s, d in pk) if pk else "No packages installed.")
+if name == "agy" and args[:1] == ["plugin"]:
+    if args[1] == "install":
+        st["on"] = True
+    elif args[1] == "uninstall":
+        st["on"] = False
+    elif args[1] == "list":
+        print("Installed plugins:\n- agenda (enabled, 1.2.0)\n    Source:     antigravity" if st.get("on") else "No plugins installed.")
+if name == "copilot" and args[:1] == ["plugin"]:
+    rest = args[1:]
+    if rest[:2] == ["marketplace", "add"]:
+        st["market"] = "hermes-agenda (Local: %s)" % rest[2] if rest[2].startswith("/") else "hermes-agenda (GitHub: %s)" % rest[2]
+    elif rest[:2] == ["marketplace", "remove"]:
+        st.pop("market", None)
+    elif rest[:2] == ["marketplace", "list"]:
+        print("Marketplaces:\n  " + st["market"] if st.get("market") else "No marketplaces.")
+    elif rest[:1] == ["install"]:
+        if not st.get("market"):
+            sys.exit("no such marketplace")
+        st["plugin"] = True
+    elif rest[:1] == ["uninstall"]:
+        st["plugin"] = False
+    elif rest[:1] == ["list"]:
+        print("Installed plugins:\n  \u2022 agenda@hermes-agenda (v1.2.0)" if st.get("plugin") else "No plugins installed.")
+state.write_text(json.dumps(st))
 """
 
 
-class Setup(unittest.TestCase):
+class SetupCase(unittest.TestCase):
+    """A throwaway home with stand-in `claude` and `codex` CLIs on PATH."""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name).resolve()
@@ -866,9 +1045,21 @@ class Setup(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def agenda(self, *args):
-        return subprocess.run([sys.executable, str(BIN), *args], capture_output=True, text=True, env=self.env,
-                              cwd=self.home, timeout=60)
+    def agenda(self, *args, bin=BIN):
+        return subprocess.run([sys.executable, str(bin), *args], capture_output=True, text=True, env=self.env,
+                              cwd=self.home, timeout=60, stdin=subprocess.DEVNULL)  # never a terminal, wherever the tests run
+
+    def fake(self, *names):
+        for name in names:
+            (self.home / "bin" / name).write_text(FAKE_CLI)
+            (self.home / "bin" / name).chmod(0o755)
+
+    def cli(self, name, *args):
+        return subprocess.run([str(self.home / "bin" / name), *args], capture_output=True, text=True, env=self.env).stdout
+
+    def calls(self):
+        log = self.home / "calls.log"
+        return log.read_text() if log.exists() else ""
 
     def read(self, rel):
         return json.loads((self.home / rel).read_text())
@@ -881,6 +1072,8 @@ class Setup(unittest.TestCase):
         return [h for groups in data.get("hooks", {}).values() for g in groups
                 for h in [g] + g.get("hooks", []) if "bin/agenda" in h.get("command", "")]
 
+
+class Setup(SetupCase):
     def test_setup_wires_found_agents_and_keeps_everything_else(self):
         mine = {"model": "opus", "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
         self.write(".claude/settings.json", mine)
@@ -983,6 +1176,224 @@ class Setup(unittest.TestCase):
         r = subprocess.run([sys.executable, str(BIN), "mcp"], input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
                            capture_output=True, text=True, env={**self.env, "AGENDA_DIR": str(self.home / "s")}, cwd=self.home)
         self.assertIn("absolute path of your working directory", json.loads(r.stdout)["result"]["tools"][0]["description"])
+
+
+class SetupSafety(SetupCase):
+    HOOK = {"hooks": [{"type": "command", "command": "echo mine"}]}
+
+    def test_a_linked_config_stays_a_link_and_keeps_its_permissions(self):
+        self.write("dotfiles/claude.json", {"model": "opus"})
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude/settings.json").symlink_to(self.home / "dotfiles/claude.json")
+        self.write(".cursor/mcp.json", {"mcpServers": {"other": {"command": "x", "env": {"TOKEN": "secret"}}}})
+        (self.home / ".cursor/mcp.json").chmod(0o600)
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "claude,cursor").returncode, 0)
+        self.assertTrue((self.home / ".claude/settings.json").is_symlink())
+        self.assertIn("hook claude", (self.home / "dotfiles/claude.json").read_text())  # written through the link
+        self.assertEqual(stat.S_IMODE((self.home / ".cursor/mcp.json").stat().st_mode), 0o600)
+        self.assertEqual([p.name for d in (".claude", ".cursor", "dotfiles") for p in (self.home / d).glob(".*tmp")], [])
+
+    def test_read_only_and_dangling_configs_are_left_alone(self):
+        self.write(".codeium/windsurf/mcp_config.json", {"mcpServers": {}})
+        (self.home / ".codeium/windsurf/mcp_config.json").chmod(0o444)
+        (self.home / ".kiro/settings").mkdir(parents=True)
+        (self.home / ".kiro/settings/mcp.json").symlink_to(self.home / "nowhere.json")
+        r = self.agenda("setup", "--yes", "--agent", "windsurf,kiro")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("read-only", r.stdout)
+        self.assertIn("missing", r.stdout)
+        self.assertEqual(self.read(".codeium/windsurf/mcp_config.json"), {"mcpServers": {}})
+        self.assertTrue((self.home / ".kiro/settings/mcp.json").is_symlink())
+        self.assertFalse((self.home / "nowhere.json").exists())
+
+    def test_someone_elses_agenda_server_is_never_replaced(self):
+        theirs = {"command": "/usr/local/bin/my-calendar-agenda", "args": []}
+        self.write(".cursor/mcp.json", {"mcpServers": {"agenda": theirs}})
+        self.write(".claude.json", {"mcpServers": {"agenda": theirs}})
+        self.write(".codex/config.toml", "[mcp_servers.agenda]\ncommand = '/usr/local/bin/my-calendar-agenda'\n")
+        r = self.agenda("setup", "--yes", "--agent", "claude,codex,cursor")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.count("isn't this one"), 3)
+        self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"], theirs)
+        self.assertEqual(self.read(".claude.json")["mcpServers"]["agenda"], theirs)
+        self.assertNotIn("mcp", self.calls())  # no `mcp remove`, no `mcp add`
+        for f in (".cursor/hooks.json", ".claude/settings.json", ".codex/hooks.json"):
+            self.assertFalse((self.home / f).exists(), f)  # nothing half done either
+        self.agenda("uninstall", "--yes", "--agent", "claude,codex,cursor")
+        self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"], theirs)
+        self.assertNotIn("mcp remove", self.calls())
+
+    def test_a_bad_second_file_means_the_first_isnt_touched(self):
+        self.write(".cursor/mcp.json", {"mcpServers": {}})
+        self.write(".cursor/hooks.json", '{ // mine\n "version": 1 }')
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "cursor").returncode, 1)
+        self.assertEqual(self.read(".cursor/mcp.json"), {"mcpServers": {}})
+
+    def test_odd_shapes_fail_one_agent_cleanly_and_the_rest_go_on(self):
+        self.write(".claude/settings.json", {"hooks": ["bad"]})
+        self.write(".gemini/settings.json", {"hooks": {"BeforeAgent": {"not": "a list"}}})
+        self.write(".codex/hooks.json", {"hooks": None})
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": [1]})
+        for cmd in (("doctor",), ("setup", "--yes"), ("doctor",), ("uninstall", "--yes")):
+            r = self.agenda(*cmd)
+            self.assertNotIn("Traceback", r.stdout + r.stderr, cmd)
+            self.assertNotIn("unexpected", r.stdout, cmd)
+        self.assertEqual(self.read(".claude/settings.json"), {"hooks": ["bad"]})
+        self.assertEqual(self.read(".gemini/settings.json"), {"hooks": {"BeforeAgent": {"not": "a list"}}})
+        self.write(".claude/settings.json", {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": f"'{BIN} hook claude"}]}]}})
+        self.assertNotIn("Traceback", self.agenda("doctor").stderr)  # an unclosed quote in our own command
+
+    def test_agents_without_a_hook_read_as_off_until_wired(self):
+        for d in (".codeium/windsurf", ".kiro/settings", ".config/amp"):
+            (self.home / d).mkdir(parents=True)
+        d = self.agenda("doctor", "--agent", "windsurf,kiro,amp")
+        self.assertEqual(d.returncode, 0, d.stdout)
+        self.assertEqual(d.stdout.count(" off"), 3)
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "windsurf,kiro,amp").stdout)
+        self.agenda("setup", "--yes", "--agent", "windsurf,kiro,amp")
+        self.assertEqual(self.agenda("doctor", "--agent", "windsurf,kiro,amp").stdout.count(" wired"), 3)
+        self.assertEqual(self.read(".config/amp/settings.json")["amp.mcpServers"]["agenda"]["args"], ["mcp"])
+
+    def test_other_peoples_empty_events_and_own_prefixes_survive(self):
+        self.write(".claude/settings.json", {"hooks": {"PreToolUse": [], "UserPromptSubmit": [self.HOOK]}})
+        self.agenda("setup", "--yes", "--agent", "claude")
+        data = self.read(".claude/settings.json")
+        self.assertEqual(data["hooks"]["PreToolUse"], [])
+        data["hooks"]["UserPromptSubmit"][1]["hooks"][0]["command"] = f"AGENDA_DIR=/x {BIN} hook claude"
+        self.write(".claude/settings.json", data)
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+wired")
+        self.agenda("setup", "--yes", "--agent", "claude")
+        self.assertEqual(self.read(".claude/settings.json"), data)  # their env prefix is kept
+        self.agenda("uninstall", "--yes", "--agent", "claude")
+        self.assertEqual(self.read(".claude/settings.json"), {"hooks": {"PreToolUse": [], "UserPromptSubmit": [self.HOOK]}})
+
+    def test_setup_again_rewrites_nothing(self):
+        self.write(".cursor/mcp.json", {})
+        self.agenda("setup", "--yes")
+        files = [self.home / f for f in (".claude/settings.json", ".codex/hooks.json", ".cursor/mcp.json", ".cursor/hooks.json")]
+        before = [(f.read_text(), f.stat().st_mtime_ns) for f in files]
+        log = self.calls()
+        self.agenda("setup", "--yes")
+        self.assertEqual([(f.read_text(), f.stat().st_mtime_ns) for f in files], before)
+        self.assertEqual(self.calls(), log)  # no `mcp remove` and `mcp add` again either
+        self.assertNotIn("env", self.read(".cursor/mcp.json")["mcpServers"]["agenda"])  # Cursor's roots say where it works
+
+    def test_claude_plugin_detection(self):
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {"agenda@hermes-agenda": [], "agenda@other": [{}]}})
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+off")  # an empty entry, someone else's plugin
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {"agenda@hermes-agenda": [{"scope": "local", "projectPath": "/p"}]}})
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+off")  # one project only
+        self.agenda("setup", "--yes", "--agent", "claude")
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {"agenda@hermes-agenda": [{"scope": "user"}]}})
+        self.assertIn("two copies", self.agenda("doctor", "--agent", "claude").stdout)
+        r = self.agenda("uninstall", "--yes", "--agent", "claude")
+        self.assertIn("still installed as a plugin", r.stdout)
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+wired\s+every turn \(as a plugin\)")
+        data = self.read(".claude/settings.json")
+        self.write(".claude/settings.json", {**data, "enabledPlugins": {"agenda@hermes-agenda": False}})
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+off")  # switched off
+
+    def test_codex_config_in_other_valid_toml_forms(self):
+        self.write(".codex/config.toml", f"[mcp_servers.\"agenda\"] # mine\ncommand = '{BIN}'\nargs = ['mcp']\n")
+        self.agenda("setup", "--yes", "--agent", "codex")
+        self.assertNotIn("codex mcp", self.calls())  # already the right server
+        self.assertRegex(self.agenda("doctor", "--agent", "codex").stdout, r"codex\s+wired")
+
+    def test_agent_names(self):
+        self.fake("agy")
+        self.assertEqual(self.agenda("setup", "--dry-run", "--agent", "antigravity,agy").stdout.count("agy plugin install"), 1)
+        r = self.agenda("setup", "--dry-run", "--agent", "claude", "--agent", "codex")
+        self.assertIn("claude ", r.stdout)
+        self.assertIn("codex ", r.stdout)
+        for empty in (("--agent", ""), ("--agent=",), ("--agent", " , ")):
+            for cmd in ("setup", "doctor", "uninstall"):
+                self.assertEqual(self.agenda(cmd, "--yes" if cmd != "doctor" else "--agent=", *empty).returncode, 2, (cmd, empty))
+
+
+class SetupPluginManagers(SetupCase):
+    def clone(self, name="agenda"):
+        """A copy of this repo under another folder name, as the README's ~/.local/share/agenda is."""
+        dst = self.home / "share" / name
+        for part in ("bin", "core", "adapters"):
+            shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
+        return dst
+
+    def test_opencode_from_a_clone_of_any_name(self):
+        self.fake("opencode")
+        dst = self.clone()
+        self.write(".config/opencode/opencode.json", {"theme": "x", "plugin": ["some-plugin"]})
+        for _ in range(2):
+            self.assertEqual(self.agenda("setup", "--yes", "--agent", "opencode", bin=dst / "bin/agenda").returncode, 0)
+        self.assertEqual(self.read(".config/opencode/opencode.json"), {"theme": "x", "plugin": ["some-plugin", str(dst)]})
+        self.assertRegex(self.agenda("doctor", "--agent", "opencode", bin=dst / "bin/agenda").stdout, r"opencode\s+wired")
+        moved = dst.rename(dst.parent / "agenda-new")
+        self.assertIn("which is gone", self.agenda("doctor", "--agent", "opencode", bin=moved / "bin/agenda").stdout)
+        self.agenda("setup", "--yes", "--agent", "opencode", bin=moved / "bin/agenda")
+        self.assertEqual(self.read(".config/opencode/opencode.json")["plugin"], ["some-plugin", str(moved)])
+        self.agenda("uninstall", "--yes", "--agent", "opencode", bin=moved / "bin/agenda")
+        self.assertEqual(self.read(".config/opencode/opencode.json"), {"theme": "x", "plugin": ["some-plugin"]})
+
+    def test_opencode_new_key_and_existing_installs(self):
+        self.fake("opencode")
+        self.write(".config/opencode/opencode.json", {"plugins": [{"package": "x"}]})
+        self.agenda("setup", "--yes", "--agent", "opencode")
+        self.assertEqual(self.read(".config/opencode/opencode.json"), {"plugins": [{"package": "x"}, str(ROOT)]})
+        for theirs in ({"plugin": ["github:zzzubair/hermes-agenda"]}, {"plugins": [{"package": "github:zzzubair/hermes-agenda#main"}]}):
+            self.write(".config/opencode/opencode.json", theirs)
+            self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "opencode").stdout)
+            self.assertEqual(self.read(".config/opencode/opencode.json"), theirs)
+            self.assertRegex(self.agenda("doctor", "--agent", "opencode").stdout, r"opencode\s+wired")
+            self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "opencode").stdout)
+
+    def test_pi(self):
+        self.fake("pi")
+        self.cli("pi", "install", "/somewhere/else")
+        self.agenda("setup", "--yes", "--agent", "pi")
+        self.agenda("setup", "--yes", "--agent", "pi")
+        self.assertEqual(self.calls().count(f"pi install {ROOT}"), 1)
+        self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired")
+        self.agenda("uninstall", "--yes", "--agent", "pi")
+        self.assertEqual(self.cli("pi", "list").split(), ["User", "packages:", "/somewhere/else", "/somewhere/else"])
+        self.cli("pi", "install", "git:github.com/zzzubair/hermes-agenda")  # the README's own install
+        self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "pi").stdout)
+        self.assertEqual(self.calls().count(f"pi install {ROOT}"), 1)
+        self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired\s+every turn \(as git:")
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "pi").stdout)
+        self.assertIn("hermes-agenda", self.cli("pi", "list"))
+
+    def test_pi_clone_that_moved(self):
+        self.fake("pi")
+        self.cli("pi", "install", "/old/place/hermes-agenda")
+        self.assertIn("which is gone", self.agenda("doctor", "--agent", "pi").stdout)
+        self.agenda("setup", "--yes", "--agent", "pi")
+        self.assertNotIn("/old/place", self.cli("pi", "list"))
+        self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired")
+
+    def test_copilot(self):
+        self.fake("copilot")
+        self.agenda("setup", "--yes", "--agent", "copilot")
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+wired")
+        self.agenda("uninstall", "--yes", "--agent", "copilot")
+        self.assertEqual((self.cli("copilot", "plugin", "list").strip(), self.cli("copilot", "plugin", "marketplace", "list").strip()),
+                         ("No plugins installed.", "No marketplaces."))
+        self.cli("copilot", "plugin", "marketplace", "add", "zzzubair/hermes-agenda")  # their own install, from GitHub
+        self.cli("copilot", "plugin", "install", "agenda@hermes-agenda")
+        self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "copilot").stdout)
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "copilot").stdout)
+        self.assertIn("agenda@hermes-agenda", self.cli("copilot", "plugin", "list"))
+        self.cli("copilot", "plugin", "marketplace", "add", "/old/place/hermes-agenda")  # a clone that moved away
+        self.assertIn("which is gone", self.agenda("doctor", "--agent", "copilot").stdout)
+        self.agenda("setup", "--yes", "--agent", "copilot")
+        self.assertIn(f"(Local: {ROOT})", self.cli("copilot", "plugin", "marketplace", "list"))
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+wired")
+
+    def test_antigravity(self):
+        self.fake("agy")
+        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+off")
+        self.agenda("setup", "--yes", "--agent", "agy")
+        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+wired")
+        self.agenda("uninstall", "--yes", "--agent", "agy")
+        self.assertRegex(self.agenda("doctor", "--agent", "agy").stdout, r"antigravity\s+off")
 
 
 class Manifests(unittest.TestCase):

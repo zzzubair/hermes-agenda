@@ -12,6 +12,7 @@ import contextlib, contextvars, fcntl, hashlib, json, os, re, secrets, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple, Optional
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 SOFT_CAP = 15
@@ -202,27 +203,66 @@ def _fmt(iso):
 
 class Scope(NamedTuple):
     """Which items a call sees. personal: items tied to no project. all: everything. project: one
-    project's items, keyed by its git remote (or its folder when it has none), named for display."""
+    project's items, keyed by its git remote (or its folder when it has none), named for display.
+    alt is the repo's folder when the key is a remote: items filed under the folder before the repo
+    had a remote still belong to it."""
     kind: str
     key: Optional[str] = None
     name: Optional[str] = None
+    alt: Optional[str] = None
 
 
 PERSONAL, ALL = Scope("personal"), Scope("all")
+RESERVED = ("personal", "none", "all")  # values of `project` that aren't project names
 
 
-def _remote_key(url):
+def path_of(value):
+    """A directory an agent reported, as a path: a plain path, or a file:// URI with its host
+    dropped and its escapes decoded. None for anything empty."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    v = value.strip()
+    if v.lower().startswith("file://"):
+        rest = v[7:]
+        if not rest.startswith("/"):  # file://host/path
+            rest = rest[rest.find("/"):] if "/" in rest else ""
+        v = unquote(rest)
+        if re.match(r"^/[A-Za-z]:[\\/]", v):  # file:///C:/path
+            v = v[1:]
+    return v or None
+
+
+def _no_git(name):
+    return name[:-4] if name.lower().endswith(".git") else name
+
+
+def _remote_key(url, base=None):
     """A git remote URL as a stable project key: host/path, lowercased, without scheme, user, port
-    or .git, so https and ssh clones of one repo match. Local paths stay paths."""
-    u = url.strip().rstrip("/")
-    u = u[:-4] if u.endswith(".git") else u
-    m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d+)?(/.*)?$", u, re.I)
-    if m and not u.lower().startswith("file://"):
-        return (m[1] + (m[2] or "")).lower()
-    m = re.match(r"^(?:[^@/]+@)?([^/:]+):(?!/)(.+)$", u)  # scp form: git@host:owner/repo
-    if m:
-        return f"{m[1]}/{m[2]}".lower()
-    return u[7:] if u.lower().startswith("file://") else u
+    or .git, so https and ssh clones of one repo match. A local remote stays a path, made absolute
+    against the repo (base) so `../upstream` in two places is two projects."""
+    u = _no_git(url.strip().rstrip("/"))
+    if u.lower().startswith("file://"):
+        local = u[7:]
+    else:
+        m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d+)?(/.*)?$", u, re.I)
+        if m:
+            return (m[1] + (m[2] or "")).lower()
+        m = re.match(r"^(?:[^@/]+@)?([^/:@]{2,}):/?(.+)$", u)  # scp form: git@host:owner/repo (one letter is a drive)
+        if m:
+            return f"{m[1]}/{m[2]}".lower()
+        local = u
+    if base and not os.path.isabs(os.path.expanduser(local)) and not re.match(r"^[A-Za-z]:[\\/]", local):
+        local = os.path.normpath(os.path.join(base, local))
+    return local
+
+
+def _config_value(raw):
+    """A value from a git config line: quotes removed, or cut at an inline comment."""
+    v = raw.strip()
+    if v.startswith('"'):
+        m = re.match(r'"((?:[^"\\]|\\.)*)"', v)
+        return re.sub(r"\\(.)", r"\1", m[1]) if m else v.strip('"')
+    return re.split(r"\s[#;]", v, maxsplit=1)[0].strip()
 
 
 def _git_remote(gitdir):
@@ -237,9 +277,9 @@ def _git_remote(gitdir):
         m = re.match(r'^\[remote\s+"(.*)"\]', t)
         if t.startswith("["):
             sec = m[1] if m else None
-        elif sec is not None and re.match(r"^url\s*=", t):
-            urls.setdefault(sec, t.split("=", 1)[1].strip())
-    return urls.get("origin") or next(iter(urls.values()), None)
+        elif sec is not None and re.match(r"^url\s*=", t, re.I):
+            urls.setdefault(sec, _config_value(t.split("=", 1)[1]))
+    return urls.get("origin") or next((u for u in urls.values() if u), None)
 
 
 def project_of(path):
@@ -262,40 +302,57 @@ def _project_in(p):
     for d in (p, *p.parents):
         if d == home:
             break  # a dotfiles repo in ~ doesn't make every folder one project
-        g = d / ".git"
-        if not g.exists():
+        g, bare = d / ".git", False
+        if g.exists():
+            gitdir = g
+            if g.is_file():  # worktree or submodule: "gitdir: <path>"
+                m = re.match(r"gitdir:\s*(.+)", g.read_text(errors="replace").strip())
+                gitdir = (d / m[1].strip()).resolve() if m else g
+        elif (d / "HEAD").is_file() and (d / "objects").is_dir() and (d / "config").is_file():
+            gitdir, bare = d, True  # inside a bare repo (or a repo's own .git folder)
+        else:
             continue
-        gitdir = g
-        if g.is_file():  # worktree or submodule: "gitdir: <path>"
-            m = re.match(r"gitdir:\s*(.+)", g.read_text(errors="replace").strip())
-            gitdir = (d / m[1].strip()).resolve() if m else g
-        common = gitdir
+        common, linked = gitdir, False
         with contextlib.suppress(OSError):
             common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve()
+            linked = True  # a worktree: the repo it belongs to is `common`
+        # The repo's own folder: beside a .git, the bare repo itself, or (a submodule) where we stand.
+        root = common.parent if common.name == ".git" else (common if linked or bare else d)
         url = _git_remote(common)
-        root = common.parent if common.name == ".git" else d
         if url:
-            name = re.split(r"[/:]", url.rstrip("/"))[-1]
-            return Scope("project", _remote_key(url), name[:-4] if name.endswith(".git") else name)
-        return Scope("project", str(root), root.name)
+            name = _no_git(re.split(r"[/:\\]", url.rstrip("/"))[-1])
+            return Scope("project", _remote_key(url, str(root)), name or _no_git(root.name), str(root))
+        return Scope("project", str(root), _no_git(root.name))
     if p == home or p == Path(p.anchor):
         return PERSONAL
     return Scope("project", str(p), p.name)
 
 
+def _pk(item):
+    pk = item.get("project")
+    return pk if isinstance(pk, str) and pk else None
+
+
 def _in(item, scope):
     if scope.kind == "all":
         return True
-    pk = item.get("project") if isinstance(item.get("project"), str) else None
+    pk = _pk(item)
     if scope.kind == "personal":
         return not pk
-    if pk == scope.key:
+    if not pk:
+        return False
+    if pk == scope.key or pk == scope.alt:
         return True
     # A project named by hand before any agent worked in it ("clashlens") joins the repo of that name,
     # and asking by name finds a repo's items.
     if "/" not in scope.key:
         return str(item.get("project_name", "")).lower() == scope.key
-    return pk is not None and "/" not in pk and pk == (scope.name or "").lower()
+    return "/" not in pk and pk == (scope.name or "").lower()
+
+
+def _projects(items):
+    """{key: name} for every project that has an item."""
+    return {_pk(i): str(i.get("project_name") or _pk(i)) for i in items if _pk(i)}
 
 
 def _resolve(value, store):
@@ -305,20 +362,23 @@ def _resolve(value, store):
         return ALL
     if v.lower() in ("personal", "none"):
         return PERSONAL
-    if v.startswith(("/", "~", "file://")) or re.match(r"^[A-Za-z]:[\\/]", v):
-        path = v[7:] if v.startswith("file://") else v
-        if not os.path.exists(os.path.expanduser(path)):
-            raise ValueError(f"project path {v!r} doesn't exist; pass your working directory's absolute path, a project name, personal or all")
-        return project_of(path)
-    known = {}
-    for i in store:
-        if i.get("project") and v.lower() in (i["project"].lower(), str(i.get("project_name", "")).lower()):
-            known[i["project"]] = i.get("project_name") or i["project"]
-    if len(known) > 1:
-        raise ValueError(f"several projects are called {v!r} ({', '.join(known)}); pass one of those keys or a path")
-    if known:
-        k, n = next(iter(known.items()))
-        return Scope("project", k, n)
+    known = _projects(store)
+    if v.startswith(("/", "~")) or v.lower().startswith("file://") or re.match(r"^[A-Za-z]:[\\/]", v):
+        path = path_of(v) or v
+        if os.path.exists(os.path.expanduser(path)):
+            return project_of(path)
+        if v in known:  # a folder that's gone still names its list
+            return Scope("project", v, known[v])
+        raise ValueError(f"project path {v!r} doesn't exist; pass your working directory's absolute path, a project name, personal or all")
+    hits = {k: n for k, n in known.items() if v.lower() in (k.lower(), n.lower())}
+    full = [k for k in hits if "/" in k]
+    if len(full) > 1:
+        raise ValueError(f"several projects are called {v!r} ({', '.join(full)}); pass one of those keys or a path")
+    if full:  # items filed under the bare name belong to the one repo of that name
+        return Scope("project", full[0], hits[full[0]])
+    if hits:
+        k = next(iter(hits))
+        return Scope("project", k, hits[k])
     return Scope("project", v.lower(), v)
 
 
@@ -327,12 +387,22 @@ def _label(item):
 
 
 def _counts(items, keep):
-    """'clashlens 2, hermes-agenda 1' for the project items that pass keep(item)."""
+    """'clashlens 2, hermes-agenda 1' for the project items that pass keep(item). Items filed under
+    a bare name count with the one repo of that name; a project whose name is shared, or reads
+    like `personal` or `all`, is shown by its key so it can be asked for."""
+    known = _projects(items)
+    by_name = {}
+    for k, n in known.items():
+        if "/" in k:
+            by_name.setdefault(n.lower(), []).append(k)
+    canon = {k: (by_name[k][0] if "/" not in k and len(by_name.get(k, [])) == 1 else k) for k in known}
     c = {}
     for i in items:
-        if i.get("project") and keep(i):
-            c[_label(i)] = c.get(_label(i), 0) + 1
-    return ", ".join(f"{k} {n}" for k, n in sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+        if _pk(i) and keep(i):
+            c[canon[_pk(i)]] = c.get(canon[_pk(i)], 0) + 1
+    names = [known[k].lower() for k in c]
+    show = {k: (k if known[k].lower() in RESERVED or names.count(known[k].lower()) > 1 else known[k]) for k in c}
+    return ", ".join(f"{show[k]} {n}" for k, n in sorted(c.items(), key=lambda kv: (-kv[1], show[kv[0]])))
 
 
 def _load():
@@ -821,15 +891,27 @@ def handle(args, scope=None, **_):
 
 def _handle(args, scope):
     a = args["action"]
+    if scope == UNKNOWN:  # better a clear error than an item filed where nobody looks
+        if a in ("list", "add") and not args.get("project"):
+            return ("error: this agent doesn't tell agenda which project you're in; pass `project`: the absolute "
+                    "path of your working directory, or `personal` for something not tied to code")
+        scope = PERSONAL
     store, now, pre = _load(), _now(), ""
     if a not in READS:
         pre = _adopt(store)
         pre = "; ".join(x for x in (pre, _settle(store)) if x)  # finish what an interrupted call left
     items = [i for i in store if not i.get("status")]
-    asked = _resolve(args["project"], items) if args.get("project") else None
+    # done, drop and snooze go by id alone: a `project` there is ignored, never a reason to fail
+    asked = _resolve(args["project"], items) if args.get("project") and a in ("list", "add", "edit", "search") else None
     if asked == ALL and a in ("add", "edit"):
         return "error: `project` all is only for list and search; pass a project, personal or a path"
     view = asked or scope
+    if a not in READS:
+        for sc in {scope, view}:  # a repo that gained a remote: its folder's items move to the remote's key
+            if sc.kind == "project" and sc.alt and sc.alt != sc.key:
+                for i in store:
+                    if i.get("project") == sc.alt:
+                        i.update(project=sc.key, project_name=sc.name)
 
     def place(it, sc):
         it.pop("project", None), it.pop("project_name", None)
