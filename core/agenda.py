@@ -247,7 +247,9 @@ def _remote_key(url, base=None):
     against the repo (base) so `../upstream` in two places is two projects."""
     u = _no_git(url.strip().rstrip("/"))
     if u.lower().startswith("file://"):
-        local = path_of(u) or u[7:]
+        local = path_of(u)
+        if not local:  # file://host/path: a repo on another machine, the same one from every clone
+            return u[7:].lower()
     else:
         m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d+)?(/.*)?$", u, re.I)
         if m:
@@ -362,6 +364,16 @@ def _projects(items):
     return {_pk(i): str(i.get("project_name") or _pk(i)) for i in items if _pk(i)}
 
 
+def _narrow(scope, items):
+    """A repo's view, as the counts group it: items filed under its bare name are its own only while
+    no other repo with items carries that name. Once one does, the name is a list of its own."""
+    if scope.kind != "project" or scope.exact or "/" not in (scope.key or ""):
+        return scope
+    name = (scope.name or "").lower()
+    twins = [k for k, n in _projects(items).items() if "/" in k and n.lower() == name and k not in (scope.key, scope.alt)]
+    return scope._replace(exact=True) if twins else scope
+
+
 def _resolve(value, store):
     """The `project` argument: all, personal, a path, or a project's name or key."""
     v = value.strip()
@@ -374,9 +386,10 @@ def _resolve(value, store):
         path = path_of(v) or v
         if os.path.exists(os.path.expanduser(path)):
             return project_of(path)
-        gone = os.path.normpath(os.path.expanduser(path))
-        if gone in known:  # a folder that's gone still names its list
-            return Scope("project", gone, known[gone])
+        gone = os.path.expanduser(path)
+        for spelling in (os.path.normpath(gone), str(Path(gone).resolve())):  # as given, and through any linked parent
+            if spelling in known:  # a folder that's gone still names its list
+                return Scope("project", spelling, known[spelling])
         raise ValueError(f"project path {v!r} doesn't exist; pass your working directory's absolute path, a project name, personal or all")
     hits = {k: n for k, n in known.items() if v.lower() in (k.lower(), n.lower())}
     full = [k for k in hits if "/" in k]
@@ -784,6 +797,7 @@ def due_now(session_id=None, first_turn=False, scope=PERSONAL):
     except (StoreError, OSError):
         return None, False
     at = _now()
+    scope = _narrow(scope, store)
     items = [i for i in store if _in(i, scope)]
     others = _counts(store, lambda i: _due_soon(i, at)) if scope.kind == "personal" else ""
     body = _render_due(items, at, _budget(), scope.name, others) if items or others else None
@@ -915,6 +929,7 @@ def _handle(args, scope):
     asked = _resolve(args["project"], items) if args.get("project") and a in ("list", "add", "edit", "search") else None
     if asked == ALL and a in ("add", "edit"):
         return "error: `project` all is only for list and search; pass a project, personal or a path"
+    asked, scope = asked and _narrow(asked, items), _narrow(scope, items)
     view = asked or scope
     if a not in READS:
         for sc in {scope, view}:  # a repo that gained a remote: its folder's items move to the remote's key

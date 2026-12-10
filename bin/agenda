@@ -98,9 +98,10 @@ def _scope(d=None, state=None):
 
 
 def _schema(state=None):
-    """The schema as this server sees its project. A client with roots tells it later, per call."""
+    """The schema as this server sees its project. A client with roots tells it later, per call;
+    one that has answered and named no folder here leaves the project to be passed."""
     here = _where(state=state)
-    if here == core.UNKNOWN and (state or {}).get("roots"):
+    if here == core.UNKNOWN and (state or {}).get("roots") and "root" not in state:
         here = None
     return core.schema(coding=True, here=here)
 
@@ -118,10 +119,14 @@ def _rpc(msg, state):
         return error(-32600, "invalid request")
     if "method" not in msg and ("result" in msg or "error" in msg):
         if msg.get("id") is not None and msg.get("id") == state.get("roots_id"):
-            # the reply to our latest roots/list: the client's workspace folders; the first real one counts
-            roots = msg["result"].get("roots") if isinstance(msg.get("result"), dict) else None
-            dirs = (_dir(r.get("uri")) for r in (roots if isinstance(roots, list) else []) if isinstance(r, dict))
-            state["root"] = next((d for d in dirs if d), None)
+            if "result" in msg:  # the client's workspace folders; the first real one counts
+                roots = msg["result"].get("roots") if isinstance(msg["result"], dict) else None
+                dirs = (_dir(r.get("uri")) for r in (roots if isinstance(roots, list) else []) if isinstance(r, dict))
+                state["root"] = next((d for d in dirs if d), None)
+            elif "root" not in state:
+                # it said it has roots and then refused the question: as good as having none, so
+                # where this server runs is still the guide
+                state["roots"] = False
         return None  # any other reply is to a request we never sent
     mid = msg.get("id")
     good_id = "id" not in msg or (isinstance(mid, (str, int)) and not isinstance(mid, bool))

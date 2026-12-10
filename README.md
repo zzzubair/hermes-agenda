@@ -59,6 +59,7 @@ It only adds its own entries, and everything else in those files stays as it was
 - Each file is backed up to `~/.local/state/agenda/backups/` before its first change, keeps its permissions, and is written through a link if your dotfiles manager linked it.
 - A file setup can't safely edit is left alone with a note: one that isn't plain JSON (comments, say), one that is read-only, or one whose `hooks` isn't shaped as expected. Nothing is half done: every file for an agent is checked before any is written.
 - An MCP server already called `agenda` that isn't this one (another tool's, or another program named `agenda`) is never replaced or removed.
+- A hook counts as setup's only when it is exactly what setup writes: `<clone>/bin/agenda hook <agent>` and nothing else on the line. A plugin's own agenda hook, or a longer command of yours that happens to call agenda, is never changed or removed.
 - An agent that already has agenda from its plugin manager is left as it is, and `uninstall` doesn't remove that install. The exception is Codex, whose plugins can't carry hooks, so setup adds just the hook.
 - Running setup again changes nothing that is already right.
 

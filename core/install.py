@@ -15,7 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin" / "agenda"
-OURS = re.compile(r"""bin/agenda['"]?\s+hook\s+(?:claude|codex|gemini|agy|copilot|cursor|text)\b""")  # our hooks, wherever the clone lives
+HOSTS = ("claude", "codex", "gemini", "cursor")  # the agents setup writes a hook for
+# One of our hook commands with a quote left open by a hand edit: nothing else may be in it.
+BROKEN = re.compile(r"""^\s*(?:[A-Za-z_]\w*=\S*\s+)*['"]?(/[^\s'"]*/bin/agenda)['"]?\s+hook\s+(?:%s)['"]?\s*$""" % "|".join(HOSTS))
 PLUGIN = "agenda@hermes-agenda"
 FOREIGN = "an `agenda` server that isn't this one"
 
@@ -95,8 +97,10 @@ def _local(spec):
     if not isinstance(spec, str):
         return None
     if spec.lower().startswith("file://"):
-        rest = spec[7:]
-        spec = unquote(rest if rest.startswith("/") else rest[rest.find("/"):] if "/" in rest else "")
+        host, slash, rest = spec[7:].partition("/")
+        if host.lower() not in ("", "localhost") or not slash:  # another machine's folder isn't one here
+            return None
+        spec = unquote("/" + rest)
     return os.path.normpath(os.path.expanduser(spec)) if spec.startswith(("/", "~")) else None
 
 
@@ -122,9 +126,13 @@ def _clones():
 
 def _was_ours(path):
     """A folder that's gone and was a clone of this plugin: setup wired it once, or it has the
-    repo's name. Only such a leftover is replaced or removed without the user asking."""
+    repo's name. Only such a leftover is replaced or removed without the user asking; a missing
+    folder that is merely called `agenda` may be anyone's."""
     path = str(path)
-    return bool(path) and not os.path.exists(path) and (path in _clones() or Path(path).name in ("agenda", "hermes-agenda"))
+    if not path or os.path.exists(path):
+        return False
+    known = _clones()
+    return path in known or str(Path(path).resolve()) in known or Path(path).name == "hermes-agenda"
 
 
 def _obj(x):
@@ -181,8 +189,42 @@ def _write(path, data):
         raise
 
 
+def _clone_bin(path):
+    """ok when `path` is a clone's bin/agenda (directly or through a link), gone when nothing is there
+    any more, None when it's something else: not absolute, not .../bin/agenda, or another program of
+    that name (no agenda core beside it, as with /usr/local/bin/agenda)."""
+    if not isinstance(path, str) or not os.path.isabs(path) or not path.endswith("/bin/agenda"):
+        return None
+    if not os.path.exists(path):
+        return "gone"
+    return "ok" if (Path(os.path.realpath(path)).parent.parent / "core" / "agenda.py").is_file() else None
+
+
+def _this(path):
+    return isinstance(path, str) and os.path.realpath(path) == str(BIN)
+
+
+def _hook_bin(command):
+    """The bin/agenda path in a hook command that is setup's: nothing but `<clone>/bin/agenda hook
+    <agent>`, give or take `NAME=value` settings in front. None for anything else: a plugin
+    manifest's `${ROOT}/bin/agenda`, another program called agenda, or ours inside a longer line."""
+    if not isinstance(command, str):
+        return None
+    try:
+        t = shlex.split(command)
+    except ValueError:
+        m = BROKEN.match(command)
+        return m[1] if m and _clone_bin(m[1]) else None
+    while t and re.match(r"^[A-Za-z_]\w*=", t[0]):
+        t = t[1:]
+    if len(t) != 3 or t[1] != "hook" or t[2] not in HOSTS or not _clone_bin(t[0]):
+        return None
+    quoted = shlex.quote(t[0])  # a path the shell would expand (`/home/$USER/...`) is theirs, not what setup wrote
+    return t[0] if quoted == t[0] or quoted in command else None
+
+
 def _is_ours(entry):
-    return isinstance(entry, dict) and isinstance(entry.get("command"), str) and bool(OURS.search(entry["command"]))
+    return isinstance(entry, dict) and _hook_bin(entry.get("command")) is not None
 
 
 def _our_hooks(data):
@@ -271,15 +313,6 @@ def _set_hook(data, path, event, group):
     return True
 
 
-def _hook_bin(command):
-    """The bin/agenda path inside one of our hook commands."""
-    try:
-        return next((t for t in shlex.split(command) if t.endswith("bin/agenda")), None)
-    except ValueError:
-        m = re.search(r"(\S*bin/agenda)", command)
-        return m[1] if m else None
-
-
 def _hook_ok(data, event, group):
     """ok when our hook is there as setup writes it, None when there's none, else what's wrong."""
     mine = list(_our_hooks(data))
@@ -289,8 +322,8 @@ def _hook_ok(data, event, group):
         return f"there {len(mine)} times: run setup again"
     ev, g, h = mine[0]
     path = _hook_bin(h["command"])
-    if not path or not Path(path).exists():
-        return f"points at {path or h['command']}, which is gone: run setup again"
+    if not os.path.exists(path):
+        return f"points at {path}, which is gone: run setup again"
     if ev != event:
         return f"under {ev}, not {event}: run setup again"
     return "ok" if _right(g, h, group) else "not as setup writes it: run setup again"
@@ -298,14 +331,11 @@ def _hook_ok(data, event, group):
 
 def _server_state(cmd, args):
     """An `agenda` MCP server by its command: ok, FOREIGN (someone else's) or gone. Ours runs
-    <clone>/bin/agenda with the one argument `mcp`; a `bin/agenda` with no agenda core beside it
-    (/usr/local/bin/agenda, say) is another program."""
-    if not isinstance(cmd, str) or not cmd.endswith("bin/agenda") or args != ["mcp"]:
+    <clone>/bin/agenda with the one argument `mcp`; anything else called agenda is another program."""
+    state = _clone_bin(cmd) if args == ["mcp"] else None
+    if state is None:
         return FOREIGN
-    p = Path(cmd)
-    if p.exists():
-        return "ok" if (p.parent.parent / "core" / "agenda.py").is_file() else FOREIGN
-    return f"points at {cmd}, which is gone: run setup again"
+    return "ok" if state == "ok" else f"points at {cmd}, which is gone: run setup again"
 
 
 def _mcp_ok(servers):
@@ -320,8 +350,52 @@ def _in_the_way(where):
                       "(rename or remove it, then run setup again)")
 
 
+class _Unread(str):
+    """Why a config file couldn't be read, standing in for the part of the wiring it holds."""
+
+
+def _part(get, *files):
+    """One part of an agent's wiring, read on its own, so a file that can't be parsed doesn't hide
+    what another file holds. Such a file matters only when agenda is in it."""
+    try:
+        return get()
+    except SetupError as e:
+        return _Unread(e) if any(_mentions(f) for f in files) else None
+
+
+def _unhook(f):
+    """Take our hooks out of a hooks file. One that can't be parsed is trouble only when we're in it."""
+    try:
+        if f.exists():
+            data = _read(f)
+            if _strip_hooks(data):
+                _write(f, data)
+    except SetupError:
+        if _mentions(f):
+            raise
+
+
+def _all(*steps):
+    """Run every step even when one fails, then report the failures together."""
+    errors = []
+    for step in steps:
+        try:
+            step()
+        except SetupError as e:
+            errors.append(str(e))
+    if errors:
+        raise SetupError("; ".join(errors))
+
+
+def _has(parts):
+    return any(v not in (None, FOREIGN) for v in parts.values())
+
+
 def _state(parts):
     """(state, detail) from {"hook": ..., "server": ...}, each ok, None (absent) or what's wrong."""
+    unread = next((v for v in parts.values() if isinstance(v, _Unread)), None)
+    if unread:
+        return "problem", str(unread)
     note = ""
     if parts.get("server") == FOREIGN:  # someone else's server isn't ours to count or to fix
         parts, note = {**parts, "server": None}, "another `agenda` MCP server is in the way"
@@ -357,6 +431,10 @@ class Agent:
     def has(self):
         """Whether there's anything of agenda's here that `remove` would take out."""
         return self.check()[0] != "off"
+
+    def theirs(self):
+        """What still gives this agent agenda when nothing of setup's does, for uninstall to mention."""
+        return ""
 
     def remove(self):
         return []
@@ -396,8 +474,10 @@ class JsonAgent(Agent):
             raise SetupError(f"{self.mcp_key} in {_short(mf)} isn't an object; left as is")
         if _mcp_ok(servers) == FOREIGN:
             raise _in_the_way(_short(mf))
-        mine = servers.get("agenda")
-        entry = {**mine, **self.server()} if isinstance(mine, dict) else self.server()  # their own keys (env) stay
+        mine, server = servers.get("agenda"), self.server()
+        if isinstance(mine, dict) and _this(mine.get("command")):
+            server["command"] = mine["command"]  # this clone, reached through a link of theirs
+        entry = {**mine, **server} if isinstance(mine, dict) else server  # their own keys (env) stay
         changed = entry != mine
         servers["agenda"] = entry
         hooked = bool(self.hook) and self._add_hook(hd, hf)
@@ -415,27 +495,22 @@ class JsonAgent(Agent):
         return list(dict.fromkeys([self.mcp_file()] + ([self.hook_file()] if self.hook else [])))
 
     def _parts(self):
-        parts = {"server": _mcp_ok(_read(self.mcp_file()).get(self.mcp_key))}
+        mf = self.mcp_file()
+        parts = {"server": _part(lambda: _mcp_ok(_read(mf).get(self.mcp_key)), mf)}
         if self.hook:
-            parts["hook"] = _hook_ok(_read(self.hook_file()), *self.hook)
+            parts["hook"] = _part(lambda: _hook_ok(_read(self.hook_file()), *self.hook), self.hook_file())
         return parts
 
     def check(self):
-        try:
-            return _state(self._parts())
-        except SetupError as e:  # a file we can't parse: a problem only if agenda is in it
-            return ("problem", str(e)) if any(_mentions(f) for f in self._files()) else ("off", "")
+        return _state(self._parts())
 
     def has(self):
-        try:
-            return any(v not in (None, FOREIGN) for v in self._parts().values())
-        except SetupError:
-            return any(_mentions(f) for f in self._files())
+        return _has(self._parts())
 
-    def remove(self):
-        for f in self._files():
+    def _clear(self, f):
+        try:
             if not f.exists():
-                continue
+                return
             data, changed = _read(f), False
             servers = data.get(self.mcp_key)
             if f == self.mcp_file() and _mcp_ok(servers) not in (None, FOREIGN):
@@ -444,6 +519,12 @@ class JsonAgent(Agent):
             changed = _strip_hooks(data) or changed
             if changed:
                 _write(f, data)
+        except SetupError:
+            if _mentions(f):  # a file we can't parse is trouble only when agenda is in it
+                raise
+
+    def remove(self):
+        _all(*(lambda f=f: self._clear(f) for f in self._files()))
         return []
 
 
@@ -478,7 +559,8 @@ class Claude(Agent):
         return _read(self.mcp_config()).get("mcpServers")
 
     def _parts(self):
-        return {"hook": _hook_ok(_read(self.settings()), self.EVENT, self.HOOK), "server": _mcp_ok(self._servers())}
+        return {"hook": _part(lambda: _hook_ok(_read(self.settings()), self.EVENT, self.HOOK), self.settings()),
+                "server": _part(lambda: _mcp_ok(self._servers()), self.mcp_config())}
 
     def found(self):
         return bool(shutil.which("claude")) or self.dir().exists()
@@ -497,7 +579,7 @@ class Claude(Agent):
             raise _in_the_way("Claude Code")
         if _set_hook(data, f, self.EVENT, self.HOOK):
             _write(f, data)
-        if state == "ok" and _obj(self._servers())["agenda"].get("command") == str(BIN):
+        if state == "ok" and _this(_obj(self._servers())["agenda"].get("command")):
             return []
         if not shutil.which("claude"):
             return ["hook added; the `claude` CLI isn't on PATH, so add the server with "
@@ -510,36 +592,132 @@ class Claude(Agent):
         return []
 
     def check(self):
-        plugin = self.plugin()
-        try:
-            parts = self._parts()
-        except SetupError as e:
-            if plugin:
-                return "wired", "as a plugin"
-            return ("problem", str(e)) if _mentions(self.settings()) or _mentions(self.mcp_config()) else ("off", "")
-        if plugin:
-            if any(v not in (None, FOREIGN) for v in parts.values()):
-                return "problem", "both the plugin and setup's hook or server: two copies; run `agenda uninstall --agent claude`"
+        parts = self._parts()
+        if not self.plugin():
+            return _state(parts)
+        if not _has(parts):
             return "wired", "as a plugin"
-        return _state(parts)
+        if any(isinstance(v, _Unread) for v in parts.values()):
+            return _state(parts)
+        return "problem", "both the plugin and setup's hook or server: two copies; run `agenda uninstall --agent claude`"
 
     def has(self):
-        try:
-            return any(v not in (None, FOREIGN) for v in self._parts().values())
-        except SetupError:
-            return _mentions(self.settings())
+        return _has(self._parts())
+
+    def _unserve(self):
+        state = self._parts()["server"]
+        if isinstance(state, _Unread):
+            raise SetupError(str(state))
+        if state not in (None, FOREIGN):
+            if not shutil.which("claude"):
+                raise SetupError("the `claude` CLI isn't on PATH, so remove the server with `claude mcp remove -s user agenda`")
+            _must("claude mcp remove", "claude", "mcp", "remove", "-s", "user", "agenda")
 
     def remove(self):
-        f = self.settings()
-        if f.exists():
-            data = _read(f)
-            if _strip_hooks(data):
-                _write(f, data)
-        if _mcp_ok(self._servers()) not in (None, FOREIGN):
-            if not shutil.which("claude"):
-                raise SetupError("hook removed; the `claude` CLI isn't on PATH, so remove the server with `claude mcp remove -s user agenda`")
-            _must("claude mcp remove", "claude", "mcp", "remove", "-s", "user", "agenda")
+        _all(lambda: _unhook(self.settings()), self._unserve)
         return []
+
+
+_TOML_KEY = re.compile(r"""\s*(?:"([^"\\]*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*""")
+_TOML_STR = r"""(?:"([^"\\]*)"|'([^']*)')"""
+
+
+def _toml_key(s):
+    """A dotted TOML key (`mcp_servers . "agenda"`) as its parts, or None when it isn't one."""
+    parts, i = [], 0
+    while True:
+        m = _TOML_KEY.match(s, i)
+        if not m:
+            return None
+        parts.append(next(g for g in m.groups() if g is not None))
+        i = m.end()
+        if i == len(s):
+            return parts
+        if s[i] != ".":
+            return None
+        i += 1
+
+
+def _toml_tables(text):
+    """config.toml cut into (table path, header, lines), the top level first. For Pythons without
+    tomllib; a header it can't follow has the path None."""
+    tables = [([], "", [])]
+    for line in text.splitlines():
+        m = re.match(r"^\s*\[\[?([^\[\]]*)\]?\]\s*(?:#.*)?$", line)
+        if m:
+            tables.append((_toml_key(m[1]), line, []))
+        else:
+            tables[-1][2].append(line)
+    return tables
+
+
+def _toml_line(line):
+    """(key parts, value text) of a `key = value` line, or (None, "")."""
+    k, eq, v = line.partition("=")
+    return (_toml_key(k), v) if eq and not k.lstrip().startswith("#") else (None, "")
+
+
+def _toml_strings(text):
+    """The strings of a TOML array of plain strings that starts `text` (it may run over lines and
+    carry comments), or None when it holds anything else."""
+    out, i, n = [], 0, len(text)
+    if not text.lstrip().startswith("["):
+        return None
+    i = text.index("[") + 1
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n,":
+            i += 1
+        elif c == "#":
+            i = text.find("\n", i) if "\n" in text[i:] else n
+        elif c == "]":
+            rest = text[i + 1:].split("\n", 1)[0].strip()
+            return out if not rest or rest.startswith("#") else None
+        else:
+            m = re.compile(_TOML_STR).match(text, i)
+            if not m:
+                return None
+            out.append(m[1] if m[1] is not None else m[2])
+            i = m.end()
+    return None
+
+
+def _toml_server(text, name="agenda"):
+    """The `name` MCP server in a Codex config as (command, args), None when there's none, or
+    ("", []) when it's there in a form this reader doesn't follow: not ours to touch."""
+    odd, body, sub = ("", []), None, False
+    for path, header, lines in _toml_tables(text):
+        if path is None:
+            if "mcp_servers" in header and name in header:
+                return odd
+        elif path == ["mcp_servers", name]:
+            if body is not None:
+                return odd
+            body = lines
+        elif path[:2] == ["mcp_servers", name]:
+            sub = True  # [mcp_servers.agenda.env]
+        elif path in ([], ["mcp_servers"]):
+            for line in lines:
+                k, v = _toml_line(line)
+                k = (path + k) if k else []
+                if k[:2] == ["mcp_servers", name] or (k == ["mcp_servers"] and name in v):
+                    return odd
+    if body is None:
+        return odd if sub else None
+    cmd = args = None
+    for n, line in enumerate(body):
+        k, v = _toml_line(line)
+        if k == ["command"]:
+            m = re.match(r"^\s*%s\s*(?:#.*)?$" % _TOML_STR, v)
+            if not m or cmd is not None:
+                return odd
+            cmd = m[1] if m[1] is not None else m[2]
+        elif k == ["args"]:
+            got = _toml_strings("\n".join([v, *body[n + 1:]]))
+            if got is None or args is not None:
+                return odd
+            args = got
+    return (cmd, args or []) if cmd else odd
 
 
 class Codex(Agent):
@@ -571,37 +749,29 @@ class Codex(Agent):
         data, text = self.config()
         if data is not None:
             return _obj(_obj(data.get("plugins")).get(PLUGIN)).get("enabled") is True
-        m = re.search(r'^[ \t]*\[plugins\.["\']' + re.escape(PLUGIN) + r'["\']\][^\n]*\n(?:(?![ \t]*\[).*\n)*?\s*enabled\s*=\s*true',
-                      text + "\n", re.M)
-        return bool(m)
+        for path, _, lines in _toml_tables(text):
+            if path == ["plugins", PLUGIN]:
+                return any(k == ["enabled"] and re.match(r"^\s*true\s*(?:#.*)?$", v) for k, v in map(_toml_line, lines))
+        return False
 
     def entry(self):
         """The `agenda` MCP server in config.toml as (command, args), or None when there's none.
-        One written in a way the 3.10 fallback can't read comes back as ("", []): not ours to touch."""
+        One written in a way the 3.10 reader doesn't follow comes back as ("", []): not ours to touch."""
         data, text = self.config()
-        if data is not None:
-            servers = _obj(data.get("mcp_servers"))
-            if "agenda" not in servers:
-                return None
-            s = _obj(servers["agenda"])
-            return (s.get("command") if isinstance(s.get("command"), str) else ""), s.get("args", [])
-        m = re.search(r'^[ \t]*\[mcp_servers\.(?:agenda|"agenda"|\'agenda\')\][^\n]*\n((?:(?![ \t]*\[).*\n?)*)', text, re.M)
-        if not m:
-            odd = re.search(r'^[ \t]*(?:mcp_servers\.)?["\']?agenda["\']?(?:\.\w+)?\s*=', text, re.M) and "mcp_servers" in text
-            return ("", []) if odd else None
-        c = re.search(r'^\s*command\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', m[1], re.M)
-        a = re.search(r'^\s*args\s*=\s*\[(.*?)\]', m[1], re.M | re.S)
-        return ((c[1] or c[2] or "") if c else ""), (re.findall(r'"([^"]*)"|\'([^\']*)\'', a[1]) if a else [])
+        if data is None:
+            return _toml_server(text)
+        servers = _obj(data.get("mcp_servers"))
+        if "agenda" not in servers:
+            return None
+        s = _obj(servers["agenda"])
+        return (s.get("command") if isinstance(s.get("command"), str) else ""), s.get("args", [])
 
     def server(self):
         e = self.entry()
-        if e is None:
-            return None
-        args = [x if isinstance(x, str) else (x[0] or x[1]) for x in e[1]] if isinstance(e[1], list) else e[1]
-        return _server_state(e[0], args)
+        return None if e is None else _server_state(*e)
 
     def _parts(self):
-        return {"hook": _hook_ok(_read(self.hooks()), self.EVENT, self.HOOK), "server": self.server()}
+        return {"hook": _part(lambda: _hook_ok(_read(self.hooks()), self.EVENT, self.HOOK), self.hooks()), "server": self.server()}
 
     def found(self):
         return bool(shutil.which("codex")) or self.dir().exists()
@@ -621,7 +791,7 @@ class Codex(Agent):
         trust = "start Codex once and trust the agenda hook when it asks (until then `codex exec` skips it)"
         if plugin:
             return ["the tool comes from the agenda plugin", trust]
-        if state == "ok" and entry[0] == str(BIN):
+        if state == "ok" and _this(entry[0]):
             return [trust]
         if not shutil.which("codex"):
             return [f"hook added; the `codex` CLI isn't on PATH, so add the server with `codex mcp add agenda -- {shlex.quote(str(BIN))} mcp`"]
@@ -633,10 +803,7 @@ class Codex(Agent):
         return [trust]
 
     def check(self):
-        try:
-            parts = self._parts()
-        except SetupError as e:
-            return ("problem", str(e)) if _mentions(self.hooks()) else ("off", "")
+        parts = self._parts()
         if self.plugin():
             if parts["server"] not in (None, FOREIGN):
                 return "problem", "both the agenda plugin and setup's `agenda` MCP server: two copies of the tool; run `codex mcp remove agenda`"
@@ -646,22 +813,20 @@ class Codex(Agent):
         return _state(parts)
 
     def has(self):
-        try:
-            return any(v not in (None, FOREIGN) for v in self._parts().values())
-        except SetupError:
-            return _mentions(self.hooks())
+        return _has(self._parts())
 
-    def remove(self):
-        f = self.hooks()
-        if f.exists():
-            data = _read(f)
-            if _strip_hooks(data):
-                _write(f, data)
+    def theirs(self):
+        return "the agenda plugin (from Codex's plugin manager) still gives it the tool" if self.plugin() else ""
+
+    def _unserve(self):
         if self.server() not in (None, FOREIGN):
             if not shutil.which("codex"):
-                raise SetupError("hook removed; the `codex` CLI isn't on PATH, so remove the server with `codex mcp remove agenda`")
+                raise SetupError("the `codex` CLI isn't on PATH, so remove the server with `codex mcp remove agenda`")
             _must("codex mcp remove", "codex", "mcp", "remove", "agenda")
-        return ["the agenda plugin (from Codex's plugin manager) still gives it the tool"] if self.plugin() else []
+
+    def remove(self):
+        _all(lambda: _unhook(self.hooks()), self._unserve)
+        return [self.theirs()] if self.theirs() else []
 
 
 class Copilot(Agent):
@@ -683,19 +848,38 @@ class Copilot(Agent):
             data = None
         return data if isinstance(data, list) else None
 
-    def plugin(self):
-        """enabled, disabled or None: the agenda plugin as `copilot plugin list` has it."""
-        data = self._json("plugin", "list")
+    def _plugins(self):
+        """{marketplace: enabled} for each plugin called agenda in `copilot plugin list`; the
+        marketplace is "" for one installed straight from a folder or repo (Copilot's older way)."""
+        data, found = self._json("plugin", "list"), {}
         if data is not None:
             for p in data:
-                if isinstance(p, dict) and p.get("name") == "agenda" and p.get("marketplace") == "hermes-agenda":
-                    return "enabled" if p.get("enabled") else "disabled"
-            return None
+                if isinstance(p, dict) and p.get("name") == "agenda" and p.get("source") != "builtin":
+                    found[str(p.get("marketplace") or "")] = bool(p.get("enabled"))
+            return found
         ok, out = _run("copilot", "plugin", "list", timeout=60)  # an older CLI: "  • agenda@hermes-agenda (v1.2.0) (enabled)"
+        builtin = False
         for line in out.splitlines() if ok else []:
-            if line.strip().startswith("• " + PLUGIN):
-                return "disabled" if "disabled" in line else "enabled"
-        return None
+            if line and not line[0].isspace():
+                builtin = line.lower().startswith("built")
+            m = re.match(r"^\s+\S\s+agenda(?:@([\w.-]+))?\s+\(v[^)]*\)(.*)$", line)
+            if m and not builtin:
+                found[m[1] or ""] = "disabled" not in m[2]
+        return found
+
+    def plugin(self, plugins=None):
+        """enabled, disabled or None: the agenda plugin of the hermes-agenda marketplace."""
+        on = (self._plugins() if plugins is None else plugins).get("hermes-agenda")
+        return None if on is None else ("enabled" if on else "disabled")
+
+    def direct(self, plugins=None):
+        """Whether agenda is installed and on without any marketplace: a copy Copilot made itself."""
+        if not (self._plugins() if plugins is None else plugins).get(""):
+            return False
+        copies = _home() / ".copilot" / "installed-plugins" / "_direct"
+        if not copies.is_dir():
+            return True
+        return any((d / "core" / "agenda.py").is_file() for d in copies.iterdir())  # not another plugin of that name
 
     def market(self):
         """Where the hermes-agenda marketplace comes from: a local folder, "other", or None."""
@@ -704,7 +888,7 @@ class Copilot(Agent):
             src = next((str(m.get("source", "")) for m in data if isinstance(m, dict) and m.get("name") == "hermes-agenda"), None)
         else:
             ok, out = _run("copilot", "plugin", "marketplace", "list", timeout=60)  # "  • hermes-agenda (Local: /path)"
-            m = re.search(r"\bhermes-agenda \((.+?)\)\s*$", out, re.M) if ok else None
+            m = re.search(r"^\s*\S\s+hermes-agenda \((.+?)\)\s*$", out, re.M) if ok else None
             src = m[1] if m else None
         if src is None:
             return None
@@ -722,10 +906,13 @@ class Copilot(Agent):
         _must("copilot plugin marketplace remove", "copilot", "plugin", "marketplace", "remove", "hermes-agenda", "--force")
 
     def install(self):
-        market, plugin = self.market(), self.plugin()
+        plugins = self._plugins()
+        market, plugin = self.market(), self.plugin(plugins)
         if self._stale(market):
             self._forget()
             market, plugin = None, None
+        if self.direct(plugins) and plugin != "enabled":
+            return ["already installed straight from a folder or repo, without a marketplace; left as is"]
         if market is not None and not self._here(market):  # theirs: GitHub, or another clone that's still there
             if plugin == "enabled":
                 return ["already installed from another source, left as is"]
@@ -744,9 +931,14 @@ class Copilot(Agent):
     def check(self):
         if not self.found():
             return "off", "`copilot` isn't on PATH"
-        market, plugin = self.market(), self.plugin()
+        plugins = self._plugins()
+        market, plugin, direct = self.market(), self.plugin(plugins), self.direct(plugins)
         if self._stale(market):
             return "problem", f"points at {market}, which is gone: run setup again"
+        if direct and plugin == "enabled":
+            return "problem", "installed twice (straight from a folder, and from a marketplace): two copies of the tool"
+        if direct:
+            return "wired", "without a marketplace"
         if self._here(market):
             return ("wired", "") if plugin == "enabled" else ("partial", "marketplace added, plugin not on: run setup again")
         return ("wired", "from another source") if market and plugin == "enabled" else ("off", "")
@@ -867,8 +1059,8 @@ class OpenCode(Agent):
     def has(self):
         try:
             return any(self._mine(e) for e in self._lists(_read(self.file())))
-        except SetupError:
-            return False
+        except SetupError:  # can't parse it: if we're in it, uninstall should say it couldn't take us out
+            return _mentions(self.file(), str(ROOT), *_clones())
 
     def remove(self):
         f = self.file()
@@ -882,6 +1074,7 @@ class OpenCode(Agent):
 
 class Pi(Agent):
     id, name, shows = "pi", "Pi", "every turn"
+    REMOTE = re.compile(r"^(?:npm|git|https?|ssh|git\+\w+):|^[\w.-]+@[\w.-]+:")  # a package source that isn't a folder
 
     def found(self):
         return bool(shutil.which("pi"))
@@ -905,18 +1098,20 @@ class Pi(Agent):
                 pkgs.append([line.strip(), None])
         found = []
         for src, folder in pkgs:
-            local = src.startswith(("/", ".", "~"))
+            src = re.sub(r"\s+\(filtered\)$", "", src)  # a package with only some of its parts switched on
+            local = not self.REMOTE.match(src)  # a folder inside Pi's own is kept as a bare `agenda`: no ./ to go by
             if local and not folder:
                 folder = os.path.normpath(os.path.join(base, os.path.expanduser(src)))
             found.append((src, folder or "", local))
         return found
 
     def _sort(self):
-        """(this clone's folder as Pi has it, folders of clones that moved away, other installs)."""
-        mine, gone, other = None, [], []
+        """(this clone's folders as Pi has it, once per way it was installed; folders of clones that
+        moved away; other installs)."""
+        mine, gone, other = [], [], []
         for src, folder, local in self.packages():
             if local and os.path.realpath(folder) == str(ROOT):
-                mine = folder
+                mine.append(folder)
             elif local and _was_ours(folder):
                 gone.append(folder)
             elif "hermes-agenda" in src or (folder and Path(folder, "adapters", "pi", "agenda.ts").exists()):
@@ -925,8 +1120,8 @@ class Pi(Agent):
 
     def install(self):
         mine, gone, other = self._sort()
-        for folder in gone:
-            _run("pi", "remove", folder)
+        for folder in gone + mine[1:]:  # leftovers of a moved clone, and this one listed a second time
+            _must("pi remove", "pi", "remove", folder)
         if mine:
             return ["already installed"]
         if other:
@@ -940,10 +1135,12 @@ class Pi(Agent):
         mine, gone, other = self._sort()
         if mine and other:
             return "problem", f"installed twice (this folder and {other[0]}): two copies of the tool"
-        if mine:
-            return "wired", ""
+        if len(mine) > 1:
+            return "problem", f"installed {len(mine)} times: run setup again"
         if gone:
             return "problem", f"points at {gone[0]}, which is gone: run setup again"
+        if mine:
+            return "wired", ""
         return ("wired", f"as {other[0]}") if other else ("off", "")
 
     def has(self):
@@ -954,7 +1151,7 @@ class Pi(Agent):
 
     def remove(self):
         mine, gone, _ = self._sort()
-        for folder in ([mine] if mine else []) + gone:  # Pi matches a local package by the path it was given
+        for folder in mine + gone:  # Pi matches a local package by the path it was given
             _must("pi remove", "pi", "remove", folder)
         return []
 
@@ -1182,7 +1379,11 @@ def uninstall(agents=None, yes=False):
             return 0
     failed = _each(ours, lambda a: a.remove(), "removed")
     for a in chosen:  # an install setup didn't make (a plugin manager's) is the user's to remove
+        if has(a):
+            continue
         state, detail = _check(a)
-        if state == "wired" and not has(a):
+        if state == "wired":
             print(f"  {a.id:<12} still installed {detail or 'another way'}: not setup's, so left alone")
+        elif a not in ours and a.theirs():  # (one we just removed from has said so itself)
+            print(f"  {a.id:<12} {a.theirs()}: not setup's, so left alone")
     return 1 if failed else 0
