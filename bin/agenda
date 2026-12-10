@@ -74,6 +74,10 @@ def _where(d=None, state=None, typed=False):
         return core.project_of(env)
     if root:
         return core.project_of(root)
+    if state and "root" in state:
+        # the client answered about its workspace and named no folder on this machine (none open, or
+        # a remote one): where this server happens to run is then no guide
+        return core.UNKNOWN
     try:
         cwd = Path.cwd().resolve()
     except OSError:  # the directory was deleted under us
@@ -188,8 +192,8 @@ def mcp():
 
 
 def _first(x):
-    """The first folder of a list an agent sent (or the one it sent as a plain string)."""
-    return x if isinstance(x, str) else (x[0] if isinstance(x, list) and x else None)
+    """The first real folder in a list an agent sent (or the one it sent as a plain string)."""
+    return next((d for d in ([x] if isinstance(x, str) else x if isinstance(x, list) else []) if _dir(d)), None)
 
 
 def hook(host, session=None, cwd=None):

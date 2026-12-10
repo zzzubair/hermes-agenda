@@ -58,13 +58,13 @@ It only adds its own entries, and everything else in those files stays as it was
 
 - Each file is backed up to `~/.local/state/agenda/backups/` before its first change, keeps its permissions, and is written through a link if your dotfiles manager linked it.
 - A file setup can't safely edit is left alone with a note: one that isn't plain JSON (comments, say), one that is read-only, or one whose `hooks` isn't shaped as expected. Nothing is half done: every file for an agent is checked before any is written.
-- An MCP server already called `agenda` that isn't this one is never replaced or removed.
+- An MCP server already called `agenda` that isn't this one (another tool's, or another program named `agenda`) is never replaced or removed.
 - An agent that already has agenda from its plugin manager is left as it is, and `uninstall` doesn't remove that install. The exception is Codex, whose plugins can't carry hooks, so setup adds just the hook.
 - Running setup again changes nothing that is already right.
 
 Codex asks you to trust a new hook the next time it starts; until you do, `codex exec` skips it.
 
-`agenda doctor` shows which agents are wired and catches problems (a moved clone, two copies of the tool). `agenda uninstall` takes it all out again; your items stay. After `git pull`, everything but Antigravity picks up the new code; if you move the clone, run setup again. Hermes isn't wired by setup: install it there as above.
+`agenda doctor` shows which agents are wired and catches problems (a moved clone, two copies of the tool, a hook that isn't as setup writes it); whatever it reports, running setup again repairs. `agenda uninstall` takes it all out again and says so when a step fails; your items stay. After `git pull`, everything but Antigravity picks up the new code; if you move the clone, run setup again from the new place and the old entries are replaced. Hermes isn't wired by setup: install it there as above.
 
 Gemini CLI, Cursor, Windsurf, Kiro and Amp are wired from their documented config formats but haven't been tested live.
 

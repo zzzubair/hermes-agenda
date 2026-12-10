@@ -675,7 +675,7 @@ class Projects(Store):
         self.A, self.B = self.core.project_of(self.a), self.core.project_of(self.b)
 
     def test_project_is_the_repo_by_remote_else_folder(self):
-        self.assertEqual(self.A, ("project", "github.com/me/alpha", "Alpha", str(self.a)))
+        self.assertEqual(self.A[:4], ("project", "github.com/me/alpha", "Alpha", str(self.a)))
         self.assertEqual(self.B[:3], ("project", str(self.b), "beta"))
         self.assertEqual(self.core.project_of(self.a / "src"), self.A)  # a subfolder is the same project
         clone = Path(self.tmp.name).resolve() / "elsewhere" / "alpha-copy"
@@ -954,6 +954,45 @@ class Projects(Store):
         self.assertEqual(one[:3], ("project", str(base / "bare.git"), "bare"))
         self.assertEqual(self.core.project_of(base / "bare.git"), one)
 
+    def test_what_the_counts_show_can_be_asked_for(self):
+        twin = self.core.Scope("project", "github.com/you/alpha", "alpha")
+        self.add("due soon", scope=self.A)
+        self.add("due later", when="+3d", scope=twin)
+        text, _ = self.core.due_now("h")
+        self.assertIn("github.com/me/alpha 1", text)  # the other Alpha isn't due, but the name alone would be unclear
+        self.assertTrue(self.core.handle({**self.ADD, "project": "alpha"}).startswith("error: several projects"))  # which one?
+        self.add("by hand", when="+2d", scope=self.core.Scope("project", "alpha", "alpha"))  # named by hand before either repo was used
+        out = self.core.handle({"action": "list"})
+        self.assertIn("alpha 1, github.com/me/alpha 1, github.com/you/alpha 1", out)
+        only = self.core.handle({"action": "list", "project": "alpha"})
+        self.assertIn("by hand", only)
+        self.assertNotIn("due soon", only)
+        self.assertTrue(self.core.handle({"action": "list", "project": "Alph"}).startswith("agenda empty"))
+
+    def test_a_gone_folder_by_any_spelling(self):
+        plain = Path(self.tmp.name).resolve() / "scratch"
+        plain.mkdir()
+        self.add("left behind", scope=self.core.project_of(plain))
+        plain.rmdir()
+        for spelling in (f"{plain}/", f"file://{plain}", f"file://localhost{plain}"):
+            self.assertIn("left behind", self.core.handle({"action": "list", "project": spelling}), spelling)
+
+    def test_file_urls(self):
+        self.assertEqual(self.core.path_of("file://localhost/srv/my%20repo"), "/srv/my repo")
+        self.assertIsNone(self.core.path_of("file://other-box/tmp"))  # another machine's folder isn't ours
+        self.assertEqual(self.core._remote_key("file://localhost/srv/git/repo.git", "/work/x"), "/srv/git/repo")
+
+    def test_a_workspace_that_isnt_on_this_machine(self):
+        # the server runs in a folder left over from before; the client now works somewhere remote
+        for reply in (self.roots("vscode-remote://ssh-remote+box/repo"), self.roots()):
+            out = self.rpc([self.INIT, self.READY, reply, self.tool()], cwd=self.b)
+            self.assertIn("pass `project`", out[-1]["result"]["content"][0]["text"])
+        out = self.rpc([self.INIT, self.READY, self.tool()], cwd=self.b)  # no answer yet: where it runs is the best guess
+        self.assertIn("to beta", out[-1]["result"]["content"][0]["text"])
+        self.add("alpha task", scope=self.A)
+        r = self.run_bin("hook", "agy", stdin=json.dumps({"conversationId": "c", "workspacePaths": ["vscode-remote://box/x", str(self.a)]}))
+        self.assertIn("alpha task", r.stdout)  # the first folder that is one, not just the first entry
+
     def test_a_repo_called_personal_can_still_be_asked_for(self):
         odd = Path(self.tmp.name).resolve() / "work" / "personal"
         odd.mkdir()
@@ -996,14 +1035,32 @@ if args[:1] == ["mcp"] and name == "codex":
     f.write_text(t)
 state = home / (name + ".state.json")  # the plugin managers below keep their state here
 st = json.loads(state.read_text()) if state.exists() else {}
-if name == "pi":  # `pi list` prints a section per level; under each source, the folder it resolved to
+rc = 0
+if os.environ.get("FAKE_FAIL") and (name + " " + " ".join(args)).startswith(os.environ["FAKE_FAIL"]):
+    print("boom")
+    sys.exit(1)
+if name == "pi":
+    # As the real one: a local source is kept relative to Pi's agent folder, `list` prints the folder
+    # beneath a source only while it exists, and `remove` wants the path the package was installed by.
+    base = Path(os.environ.get("PI_CODING_AGENT_DIR") or home / ".pi" / "agent")
     pk = st.setdefault("pkgs", [])
+    full = lambda src: os.path.normpath(os.path.join(base, src)) if src.startswith(".") else src
     if args[:1] == ["install"]:
-        pk.append([args[1], args[1] if args[1].startswith("/") else str(home / ".pi/git" / args[1].split(":")[-1])])
+        pk.append(os.path.relpath(args[1], base) if args[1].startswith("/") else args[1])
     elif args[:1] == ["remove"]:
-        st["pkgs"] = [p for p in pk if p[0] != args[1]]
+        st["pkgs"] = [p for p in pk if full(p) != args[1]]
+        if len(st["pkgs"]) == len(pk):
+            print("No matching package found for " + args[1])
+            rc = 1
     elif args[:1] == ["list"]:
-        print("User packages:\n" + "\n".join(f"  {s}\n    {d}" for s, d in pk) if pk else "No packages installed.")
+        lines = []
+        for src in pk:
+            lines.append("  " + src)
+            if not src.startswith("."):
+                lines.append("    " + str(base / "git" / src.split(":")[-1]))
+            elif os.path.exists(full(src)):
+                lines.append("    " + full(src))
+        print("User packages:\n" + "\n".join(lines) if pk else "No packages installed.")
 if name == "agy" and args[:1] == ["plugin"]:
     if args[1] == "install":
         st["on"] = True
@@ -1012,22 +1069,62 @@ if name == "agy" and args[:1] == ["plugin"]:
     elif args[1] == "list":
         print("Installed plugins:\n- agenda (enabled, 1.2.0)\n    Source:     antigravity" if st.get("on") else "No plugins installed.")
 if name == "copilot" and args[:1] == ["plugin"]:
-    rest = args[1:]
+    # As Copilot CLI 1.0.124: one marketplace per name, a plugin from a local marketplace is "live"
+    # (uninstall only disables it, and it goes when its marketplace does), --json on both lists.
+    rest, js, force = [a for a in args[1:] if a not in ("--json", "--force")], "--json" in args, "--force" in args
+    mk, pl = st.get("market"), st.get("plugin")
+    if js and os.environ.get("FAKE_COPILOT_OLD"):
+        sys.stderr.write("error: unknown option '--json'\n")
+        sys.exit(1)
     if rest[:2] == ["marketplace", "add"]:
-        st["market"] = "hermes-agenda (Local: %s)" % rest[2] if rest[2].startswith("/") else "hermes-agenda (GitHub: %s)" % rest[2]
+        if mk:
+            print('Failed to add marketplace: Marketplace "hermes-agenda" already registered')
+            rc = 1
+        else:
+            st["market"] = ("Local: " if rest[2].startswith("/") else "GitHub: ") + rest[2]
     elif rest[:2] == ["marketplace", "remove"]:
-        st.pop("market", None)
+        if not mk:
+            rc = 1
+        elif mk.startswith("Local") and not os.path.exists(mk[7:]) and not force:
+            print("Failed to remove marketplace: Cannot verify marketplace dependents: Local marketplace path does not exist: " + mk[7:])
+            rc = 1  # a marketplace it can no longer read only goes with --force
+        else:
+            if mk.startswith("Local") or force:
+                st.pop("plugin", None)
+            st.pop("market", None)
     elif rest[:2] == ["marketplace", "list"]:
-        print("Marketplaces:\n  " + st["market"] if st.get("market") else "No marketplaces.")
+        if js:
+            print(json.dumps(([{"name": "hermes-agenda", "source": mk, "isDefault": False}] if mk else [])
+                             + [{"name": "awesome-copilot", "source": "GitHub: github/awesome-copilot", "isDefault": True}]))
+        else:
+            print("Included with GitHub Copilot:\n  ◆ awesome-copilot (GitHub: github/awesome-copilot)"
+                  + ("\n\nRegistered marketplaces:\n  • hermes-agenda (%s)" % mk if mk else ""))
     elif rest[:1] == ["install"]:
-        if not st.get("market"):
-            sys.exit("no such marketplace")
-        st["plugin"] = True
+        rc = 0 if mk else 1
+        if mk:
+            st["plugin"] = "enabled"
+    elif rest[:1] == ["enable"]:
+        rc = 0 if pl else 1
+        if pl:
+            st["plugin"] = "enabled"
     elif rest[:1] == ["uninstall"]:
-        st["plugin"] = False
+        rc = 0 if pl else 1
+        if pl and mk and mk.startswith("Local"):
+            st["plugin"] = "disabled"
+        else:
+            st.pop("plugin", None)
     elif rest[:1] == ["list"]:
-        print("Installed plugins:\n  \u2022 agenda@hermes-agenda (v1.2.0)" if st.get("plugin") else "No plugins installed.")
+        live = bool(mk) and mk.startswith("Local")
+        if js:
+            print(json.dumps([{"name": "computer-use", "enabled": False, "source": "builtin", "marketplace": "", "version": "0.1"}]
+                             + ([{"name": "agenda", "enabled": pl == "enabled", "source": "live" if live else "installed",
+                                  "marketplace": "hermes-agenda", "version": "1.2.0"}] if pl else [])))
+        else:
+            print("Built-in plugins:\n  • computer-use (v0.1.102) [disabled]"
+                  + ("\nLive Plugins (loaded from a local marketplace directory, never copied):\n  • agenda@hermes-agenda (v1.2.0) (%s)\n      from %s" % (pl, mk[7:])
+                     if pl and live else "\nInstalled plugins:\n  • agenda@hermes-agenda (v1.2.0)" if pl else ""))
 state.write_text(json.dumps(st))
+sys.exit(rc)
 """
 
 
@@ -1045,8 +1142,8 @@ class SetupCase(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def agenda(self, *args, bin=BIN):
-        return subprocess.run([sys.executable, str(bin), *args], capture_output=True, text=True, env=self.env,
+    def agenda(self, *args, bin=BIN, **env):
+        return subprocess.run([sys.executable, str(bin), *args], capture_output=True, text=True, env={**self.env, **env},
                               cwd=self.home, timeout=60, stdin=subprocess.DEVNULL)  # never a terminal, wherever the tests run
 
     def fake(self, *names):
@@ -1148,7 +1245,7 @@ class Setup(SetupCase):
         self.assertNotIn("codex mcp add", log.read_text() if log.exists() else "")  # the plugin has the tool
         self.assertRegex(self.agenda("doctor").stdout, r"codex\s+wired\s+every turn \(tool from the plugin\)")
         (self.home / ".codex/config.toml").write_text('[plugins."agenda@hermes-agenda"]\nenabled = true\n'
-                                                      f'[mcp_servers.agenda]\ncommand = "{BIN}"\n')
+                                                      f'[mcp_servers.agenda]\ncommand = "{BIN}"\nargs = ["mcp"]\n')
         self.assertIn("two copies of the tool", self.agenda("doctor").stdout)
 
     def test_doctor_notices_a_moved_clone(self):
@@ -1223,6 +1320,85 @@ class SetupSafety(SetupCase):
         self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"], theirs)
         self.assertNotIn("mcp remove", self.calls())
 
+    def test_another_program_called_agenda_isnt_ours_either(self):
+        tool = self.home / "usr/local/bin/agenda"  # ends in bin/agenda, exists, and is nothing of ours
+        self.write("usr/local/bin/agenda", "#!/bin/sh\n")
+        for theirs in ({"command": str(tool), "args": ["--calendar"]}, {"command": str(tool), "args": ["mcp"]},
+                       {"command": str(BIN), "args": ["serve"]}, {"command": str(BIN)}):
+            self.write(".cursor/mcp.json", {"mcpServers": {"agenda": theirs}})
+            self.write(".claude.json", {"mcpServers": {"agenda": theirs}})
+            self.assertEqual(self.agenda("setup", "--yes", "--agent", "claude,cursor").returncode, 1, theirs)
+            self.agenda("uninstall", "--yes", "--agent", "claude,cursor")
+            self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"], theirs)
+            self.assertEqual(self.read(".claude.json")["mcpServers"]["agenda"], theirs)
+        self.assertNotIn("mcp", self.calls())
+        self.write(".codex/config.toml", f'[mcp_servers.agenda]\ncommand = "{tool}"\nargs = ["mcp"]\n[plugins."agenda@hermes-agenda"]\nenabled = true\n')
+        self.assertNotIn("two copies", self.agenda("doctor", "--agent", "codex").stdout)  # their server isn't a second copy of ours
+
+    def test_setup_repairs_what_doctor_complains_about(self):
+        cmd = f"{BIN} hook claude"
+        grouped = lambda c, **kw: {"hooks": [{"type": "command", "command": c, "timeout": 10, **kw}]}
+        broken = {"an unclosed quote": {"UserPromptSubmit": [grouped("'" + cmd)]},
+                  "a path that only ends like ours": {"UserPromptSubmit": [grouped("/old" + cmd)]},
+                  "the flat shape": {"UserPromptSubmit": [{"command": cmd}]},
+                  "the wrong event": {"Stop": [grouped(cmd)]},
+                  "a field missing": {"UserPromptSubmit": [{"hooks": [{"command": cmd}]}]},
+                  "there twice": {"UserPromptSubmit": [grouped(cmd), grouped(cmd)]}}
+        for what, hooks in broken.items():
+            self.write(".claude/settings.json", {"hooks": hooks})
+            self.assertNotRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+wired", what)
+            self.agenda("setup", "--yes", "--agent", "claude")
+            self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+wired", what)
+            self.assertEqual(self.read(".claude/settings.json")["hooks"], {"UserPromptSubmit": [grouped(cmd)]}, what)
+
+    def test_their_own_settings_on_our_server_stay(self):
+        self.write(".cursor/mcp.json", {"mcpServers": {"agenda": {"command": str(BIN), "args": ["mcp"], "env": {"AGENDA_DIR": "/x"}}}})
+        self.agenda("setup", "--yes", "--agent", "cursor")
+        self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"]["env"], {"AGENDA_DIR": "/x"})
+
+    def test_a_folder_that_cant_be_written_means_nothing_is(self):
+        self.write("dotfiles/hooks.json", {})
+        (self.home / ".cursor").mkdir()
+        (self.home / ".cursor/hooks.json").symlink_to(self.home / "dotfiles/hooks.json")
+        (self.home / ".cursor").chmod(0o555)
+        try:
+            self.assertEqual(self.agenda("setup", "--yes", "--agent", "cursor").returncode, 1)
+        finally:
+            (self.home / ".cursor").chmod(0o755)
+        self.assertEqual(self.read("dotfiles/hooks.json"), {})
+        self.write(".codeium/windsurf/mcp_config.json", {})
+        self.agenda("setup", "--yes", "--agent", "windsurf")
+        (self.home / ".codeium/windsurf/mcp_config.json").chmod(0o444)
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "windsurf").returncode, 0)  # already right: nothing to write
+
+    def test_a_removal_that_fails_says_so(self):
+        self.fake("agy")
+        self.agenda("setup", "--yes", "--agent", "claude,agy")
+        r = self.agenda("uninstall", "--yes", "--agent", "agy", FAKE_FAIL="agy plugin uninstall")
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"antigravity\s+failed")
+        (self.home / "bin/claude").unlink()  # the CLI that would remove the server is gone
+        r = self.agenda("uninstall", "--yes", "--agent", "claude")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("claude mcp remove -s user agenda", r.stdout)
+        self.assertNotRegex(r.stdout, r"claude\s+removed")
+
+    def test_config_we_cant_read_but_arent_in_is_not_a_problem(self):
+        self.write(".claude/settings.json", '// mine\n{"model": "opus"}\n')
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+off")
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {"agenda@hermes-agenda": [{"scope": "user"}]}})
+        self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+wired\s+every turn \(as a plugin\)")
+        self.fake("opencode")
+        self.write(".config/opencode/opencode.json", '{ // mine\n "plugin": ["x"] }')
+        self.assertRegex(self.agenda("doctor", "--agent", "opencode").stdout, r"opencode\s+off")
+        self.write(".config/opencode/opencode.json", '{ // mine\n "plugin": ["github:zzzubair/hermes-agenda"] }')
+        self.assertRegex(self.agenda("doctor", "--agent", "opencode").stdout, r"opencode\s+problem")
+
+    def test_codex_plugin_stays_and_uninstall_says_so(self):
+        self.write(".codex/config.toml", '[plugins."agenda@hermes-agenda"]\nenabled = true\n')
+        self.agenda("setup", "--yes", "--agent", "codex")
+        self.assertIn("still gives it the tool", self.agenda("uninstall", "--yes", "--agent", "codex").stdout)
+
     def test_a_bad_second_file_means_the_first_isnt_touched(self):
         self.write(".cursor/mcp.json", {"mcpServers": {}})
         self.write(".cursor/hooks.json", '{ // mine\n "version": 1 }')
@@ -1238,6 +1414,10 @@ class SetupSafety(SetupCase):
             r = self.agenda(*cmd)
             self.assertNotIn("Traceback", r.stdout + r.stderr, cmd)
             self.assertNotIn("unexpected", r.stdout, cmd)
+            if cmd[0] == "setup":
+                self.assertRegex(r.stdout, r"claude\s+failed")
+                self.assertRegex(r.stdout, r"gemini\s+failed")
+                self.assertRegex(r.stdout, r"codex\s+done")  # null `hooks` is fixable, and the others' trouble didn't stop it
         self.assertEqual(self.read(".claude/settings.json"), {"hooks": ["bad"]})
         self.assertEqual(self.read(".gemini/settings.json"), {"hooks": {"BeforeAgent": {"not": "a list"}}})
         self.write(".claude/settings.json", {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": f"'{BIN} hook claude"}]}]}})
@@ -1299,6 +1479,22 @@ class SetupSafety(SetupCase):
         self.assertNotIn("codex mcp", self.calls())  # already the right server
         self.assertRegex(self.agenda("doctor", "--agent", "codex").stdout, r"codex\s+wired")
 
+    def test_codex_config_without_a_toml_parser(self):
+        spec = importlib.util.spec_from_file_location("agenda_install_test", ROOT / "core" / "install.py")
+        inst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst)
+        cases = {f'[mcp_servers.agenda]\ncommand = "{BIN}"\nargs = ["mcp"]\n': ("ok", False),
+                 f"  [mcp_servers.\"agenda\"] # mine\n  command = '{BIN}'\n  args = ['mcp']\n": ("ok", False),
+                 f'[mcp_servers.agenda]\ncommand = "{BIN}"\n': (inst.FOREIGN, False),
+                 '[mcp_servers.other]\ncommand = "y"\n[plugins."agenda@hermes-agenda"]\nenabled = true\n': (None, True),
+                 '[plugins."agenda@hermes-agenda"]\nenabled = false\n[plugins."agenda@other"]\nenabled = true\n': (None, False),
+                 f'[mcp_servers]\nagenda = {{ command = "{BIN}", args = ["mcp"] }}\n': (inst.FOREIGN, False),  # can't read it: hands off
+                 f'mcp_servers.agenda.command = "{BIN}"\n': (inst.FOREIGN, False)}
+        with mock.patch.dict(sys.modules, {"tomllib": None}), mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
+            for text, want in cases.items():  # as on Python 3.10, which has no tomllib
+                self.write(".codex/config.toml", text)
+                self.assertEqual((inst.Codex().server(), inst.Codex().plugin()), want, text)
+
     def test_agent_names(self):
         self.fake("agy")
         self.assertEqual(self.agenda("setup", "--dry-run", "--agent", "antigravity,agy").stdout.count("agy plugin install"), 1)
@@ -1306,8 +1502,8 @@ class SetupSafety(SetupCase):
         self.assertIn("claude ", r.stdout)
         self.assertIn("codex ", r.stdout)
         for empty in (("--agent", ""), ("--agent=",), ("--agent", " , ")):
-            for cmd in ("setup", "doctor", "uninstall"):
-                self.assertEqual(self.agenda(cmd, "--yes" if cmd != "doctor" else "--agent=", *empty).returncode, 2, (cmd, empty))
+            for cmd in (("setup", "--yes"), ("doctor",), ("uninstall", "--yes")):
+                self.assertEqual(self.agenda(*cmd, *empty).returncode, 2, (cmd, empty))
 
 
 class SetupPluginManagers(SetupCase):
@@ -1320,18 +1516,18 @@ class SetupPluginManagers(SetupCase):
 
     def test_opencode_from_a_clone_of_any_name(self):
         self.fake("opencode")
-        dst = self.clone()
-        self.write(".config/opencode/opencode.json", {"theme": "x", "plugin": ["some-plugin"]})
+        dst = self.clone("my-todo")
+        self.write(".config/opencode/opencode.json", {"theme": "x", "plugin": ["some-plugin", "/gone/elsewhere"]})
         for _ in range(2):
             self.assertEqual(self.agenda("setup", "--yes", "--agent", "opencode", bin=dst / "bin/agenda").returncode, 0)
-        self.assertEqual(self.read(".config/opencode/opencode.json"), {"theme": "x", "plugin": ["some-plugin", str(dst)]})
+        self.assertEqual(self.read(".config/opencode/opencode.json")["plugin"], ["some-plugin", "/gone/elsewhere", str(dst)])
         self.assertRegex(self.agenda("doctor", "--agent", "opencode", bin=dst / "bin/agenda").stdout, r"opencode\s+wired")
-        moved = dst.rename(dst.parent / "agenda-new")
+        moved = dst.rename(dst.parent / "my-todo-2")
         self.assertIn("which is gone", self.agenda("doctor", "--agent", "opencode", bin=moved / "bin/agenda").stdout)
         self.agenda("setup", "--yes", "--agent", "opencode", bin=moved / "bin/agenda")
-        self.assertEqual(self.read(".config/opencode/opencode.json")["plugin"], ["some-plugin", str(moved)])
+        self.assertEqual(self.read(".config/opencode/opencode.json")["plugin"], ["some-plugin", "/gone/elsewhere", str(moved)])
         self.agenda("uninstall", "--yes", "--agent", "opencode", bin=moved / "bin/agenda")
-        self.assertEqual(self.read(".config/opencode/opencode.json"), {"theme": "x", "plugin": ["some-plugin"]})
+        self.assertEqual(self.read(".config/opencode/opencode.json"), {"theme": "x", "plugin": ["some-plugin", "/gone/elsewhere"]})
 
     def test_opencode_new_key_and_existing_installs(self):
         self.fake("opencode")
@@ -1352,8 +1548,10 @@ class SetupPluginManagers(SetupCase):
         self.agenda("setup", "--yes", "--agent", "pi")
         self.assertEqual(self.calls().count(f"pi install {ROOT}"), 1)
         self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired")
-        self.agenda("uninstall", "--yes", "--agent", "pi")
-        self.assertEqual(self.cli("pi", "list").split(), ["User", "packages:", "/somewhere/else", "/somewhere/else"])
+        self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "pi").returncode, 0)
+        left = self.cli("pi", "list")
+        self.assertIn("somewhere/else", left)  # someone else's package, gone folder and all, isn't ours to clear
+        self.assertNotIn(ROOT.name, left)
         self.cli("pi", "install", "git:github.com/zzzubair/hermes-agenda")  # the README's own install
         self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "pi").stdout)
         self.assertEqual(self.calls().count(f"pi install {ROOT}"), 1)
@@ -1363,29 +1561,70 @@ class SetupPluginManagers(SetupCase):
 
     def test_pi_clone_that_moved(self):
         self.fake("pi")
-        self.cli("pi", "install", "/old/place/hermes-agenda")
-        self.assertIn("which is gone", self.agenda("doctor", "--agent", "pi").stdout)
-        self.agenda("setup", "--yes", "--agent", "pi")
-        self.assertNotIn("/old/place", self.cli("pi", "list"))
+        dst = self.clone("my-todo")
+        self.agenda("setup", "--yes", "--agent", "pi", bin=dst / "bin/agenda")
+        self.assertRegex(self.agenda("doctor", "--agent", "pi", bin=dst / "bin/agenda").stdout, r"pi\s+wired")
+        moved = dst.rename(dst.parent / "my-todo-2")
+        self.assertNotIn(str(dst), self.cli("pi", "list").replace("../../share/my-todo\n", ""))  # Pi no longer prints the folder
+        self.assertIn("which is gone", self.agenda("doctor", "--agent", "pi", bin=moved / "bin/agenda").stdout)
+        self.agenda("setup", "--yes", "--agent", "pi", bin=moved / "bin/agenda")
+        self.assertEqual(self.cli("pi", "list").split(), ["User", "packages:", "../../share/my-todo-2", str(moved)])
+        self.assertRegex(self.agenda("doctor", "--agent", "pi", bin=moved / "bin/agenda").stdout, r"pi\s+wired")
+        self.agenda("uninstall", "--yes", "--agent", "pi", bin=moved / "bin/agenda")
+        self.assertEqual(self.cli("pi", "list").strip(), "No packages installed.")
+
+    def test_pi_installed_through_a_link(self):
+        self.fake("pi")
+        (self.home / "link").symlink_to(ROOT)
+        self.cli("pi", "install", str(self.home / "link"))
         self.assertRegex(self.agenda("doctor", "--agent", "pi").stdout, r"pi\s+wired")
+        self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "pi").returncode, 0)
+        self.assertEqual(self.cli("pi", "list").strip(), "No packages installed.")
+
+    def copilot(self, **env):
+        lists = lambda: (self.cli("copilot", "plugin", "list"), self.cli("copilot", "plugin", "marketplace", "list"))
+        self.agenda("setup", "--yes", "--agent", "copilot", **env)
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot", **env).stdout, r"copilot\s+wired")
+        self.cli("copilot", "plugin", "uninstall", "agenda@hermes-agenda")  # a live plugin is only disabled by this
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot", **env).stdout, r"copilot\s+partial")
+        self.agenda("setup", "--yes", "--agent", "copilot", **env)
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot", **env).stdout, r"copilot\s+wired")
+        self.cli("copilot", "plugin", "uninstall", "agenda@hermes-agenda")
+        self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "copilot", **env).returncode, 0)  # disabled or not, it goes
+        plugins, markets = lists()
+        self.assertNotIn("agenda", plugins + markets.replace("awesome", ""))
+        # their own install, from GitHub: neither setup nor uninstall touches it, on or off
+        self.cli("copilot", "plugin", "marketplace", "add", "zzzubair/hermes-agenda")
+        before = self.calls()
+        self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "copilot", **env).stdout)
+        self.assertNotIn("plugin install", self.calls()[len(before):])  # registered but off: not ours to switch on
+        self.cli("copilot", "plugin", "install", "agenda@hermes-agenda")
+        self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "copilot", **env).stdout)
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot", **env).stdout, r"copilot\s+wired\s+.*another source")
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "copilot", **env).stdout)
+        self.assertIn("agenda@hermes-agenda", lists()[0])
+        self.assertIn("GitHub: zzzubair/hermes-agenda", lists()[1])
+        # a clone that moved away, whatever it was called
+        self.cli("copilot", "plugin", "uninstall", "agenda@hermes-agenda")
+        self.cli("copilot", "plugin", "marketplace", "remove", "hermes-agenda")
+        self.cli("copilot", "plugin", "marketplace", "add", "/old/place/my-todo")
+        self.cli("copilot", "plugin", "install", "agenda@hermes-agenda")
+        self.assertIn("which is gone", self.agenda("doctor", "--agent", "copilot", **env).stdout)
+        self.agenda("setup", "--yes", "--agent", "copilot", **env)
+        self.assertIn(f"(Local: {ROOT})", lists()[1])
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot", **env).stdout, r"copilot\s+wired")
+        self.cli("copilot", "plugin", "marketplace", "remove", "hermes-agenda")
+        self.cli("copilot", "plugin", "marketplace", "add", "/old/place/my-todo")
+        self.assertEqual(self.agenda("uninstall", "--yes", "--agent", "copilot", **env).returncode, 0)  # a moved clone's leftovers go too
+        self.assertNotIn("hermes-agenda", lists()[1])
 
     def test_copilot(self):
         self.fake("copilot")
-        self.agenda("setup", "--yes", "--agent", "copilot")
-        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+wired")
-        self.agenda("uninstall", "--yes", "--agent", "copilot")
-        self.assertEqual((self.cli("copilot", "plugin", "list").strip(), self.cli("copilot", "plugin", "marketplace", "list").strip()),
-                         ("No plugins installed.", "No marketplaces."))
-        self.cli("copilot", "plugin", "marketplace", "add", "zzzubair/hermes-agenda")  # their own install, from GitHub
-        self.cli("copilot", "plugin", "install", "agenda@hermes-agenda")
-        self.assertIn("left as is", self.agenda("setup", "--yes", "--agent", "copilot").stdout)
-        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "copilot").stdout)
-        self.assertIn("agenda@hermes-agenda", self.cli("copilot", "plugin", "list"))
-        self.cli("copilot", "plugin", "marketplace", "add", "/old/place/hermes-agenda")  # a clone that moved away
-        self.assertIn("which is gone", self.agenda("doctor", "--agent", "copilot").stdout)
-        self.agenda("setup", "--yes", "--agent", "copilot")
-        self.assertIn(f"(Local: {ROOT})", self.cli("copilot", "plugin", "marketplace", "list"))
-        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+wired")
+        self.copilot()
+
+    def test_copilot_without_json_output(self):
+        self.fake("copilot")
+        self.copilot(FAKE_COPILOT_OLD="1")
 
     def test_antigravity(self):
         self.fake("agy")

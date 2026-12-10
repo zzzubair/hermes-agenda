@@ -205,11 +205,13 @@ class Scope(NamedTuple):
     """Which items a call sees. personal: items tied to no project. all: everything. project: one
     project's items, keyed by its git remote (or its folder when it has none), named for display.
     alt is the repo's folder when the key is a remote: items filed under the folder before the repo
-    had a remote still belong to it."""
+    had a remote still belong to it. exact: only items under this very key (a hand-given name that
+    several repos also carry), where a name otherwise also finds the repo called that."""
     kind: str
     key: Optional[str] = None
     name: Optional[str] = None
     alt: Optional[str] = None
+    exact: bool = False
 
 
 PERSONAL, ALL = Scope("personal"), Scope("all")
@@ -217,15 +219,18 @@ RESERVED = ("personal", "none", "all")  # values of `project` that aren't projec
 
 
 def path_of(value):
-    """A directory an agent reported, as a path: a plain path, or a file:// URI with its host
-    dropped and its escapes decoded. None for anything empty."""
+    """A directory an agent reported, as a path: a plain path, or a file:// URI with its escapes
+    decoded. None for anything empty, and for a file on another machine (file://box/path)."""
     if not isinstance(value, str) or not value.strip():
         return None
     v = value.strip()
     if v.lower().startswith("file://"):
         rest = v[7:]
-        if not rest.startswith("/"):  # file://host/path
-            rest = rest[rest.find("/"):] if "/" in rest else ""
+        if not rest.startswith("/"):  # file://host/path: only this machine's
+            host, _, rest = rest.partition("/")
+            if host.lower() != "localhost":
+                return None
+            rest = "/" + rest
         v = unquote(rest)
         if re.match(r"^/[A-Za-z]:[\\/]", v):  # file:///C:/path
             v = v[1:]
@@ -242,7 +247,7 @@ def _remote_key(url, base=None):
     against the repo (base) so `../upstream` in two places is two projects."""
     u = _no_git(url.strip().rstrip("/"))
     if u.lower().startswith("file://"):
-        local = u[7:]
+        local = path_of(u) or u[7:]
     else:
         m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d+)?(/.*)?$", u, re.I)
         if m:
@@ -345,6 +350,8 @@ def _in(item, scope):
         return True
     # A project named by hand before any agent worked in it ("clashlens") joins the repo of that name,
     # and asking by name finds a repo's items.
+    if scope.exact:
+        return False
     if "/" not in scope.key:
         return str(item.get("project_name", "")).lower() == scope.key
     return "/" not in pk and pk == (scope.name or "").lower()
@@ -367,12 +374,15 @@ def _resolve(value, store):
         path = path_of(v) or v
         if os.path.exists(os.path.expanduser(path)):
             return project_of(path)
-        if v in known:  # a folder that's gone still names its list
-            return Scope("project", v, known[v])
+        gone = os.path.normpath(os.path.expanduser(path))
+        if gone in known:  # a folder that's gone still names its list
+            return Scope("project", gone, known[gone])
         raise ValueError(f"project path {v!r} doesn't exist; pass your working directory's absolute path, a project name, personal or all")
     hits = {k: n for k, n in known.items() if v.lower() in (k.lower(), n.lower())}
     full = [k for k in hits if "/" in k]
     if len(full) > 1:
+        if v.lower() in hits:  # the name itself is a list too (given by hand): it means that one
+            return Scope("project", v.lower(), hits[v.lower()], exact=True)
         raise ValueError(f"several projects are called {v!r} ({', '.join(full)}); pass one of those keys or a path")
     if full:  # items filed under the bare name belong to the one repo of that name
         return Scope("project", full[0], hits[full[0]])
@@ -400,7 +410,7 @@ def _counts(items, keep):
     for i in items:
         if _pk(i) and keep(i):
             c[canon[_pk(i)]] = c.get(canon[_pk(i)], 0) + 1
-    names = [known[k].lower() for k in c]
+    names = [known[k].lower() for k in set(canon.values())]  # every open project, shown here or not
     show = {k: (k if known[k].lower() in RESERVED or names.count(known[k].lower()) > 1 else known[k]) for k in c}
     return ", ".join(f"{show[k]} {n}" for k, n in sorted(c.items(), key=lambda kv: (-kv[1], show[kv[0]])))
 
