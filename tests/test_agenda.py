@@ -1545,9 +1545,7 @@ class SetupSafety(SetupCase):
             self.assertTrue(inst._was_ours("/old/place/my-todo"))  # setup wired it once
 
     def test_a_moved_clone_is_followed(self):
-        dst = self.home / "share" / "my-todo"
-        for part in ("bin", "core", "adapters"):
-            shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
+        dst = self.clone("my-todo")
         self.write(".cursor/mcp.json", {})
         self.agenda("setup", "--yes", "--agent", "claude,cursor", bin=dst / "bin/agenda")
         moved = dst.rename(dst.parent / "my-todo-2")
@@ -1557,6 +1555,58 @@ class SetupSafety(SetupCase):
         self.assertEqual(self.agenda("doctor", "--agent", "claude,cursor", bin=moved / "bin/agenda").stdout.count(" wired"), 2)
         self.assertEqual(len(self.ours(self.read(".claude/settings.json"))), 1)
         self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"]["command"], str(moved / "bin/agenda"))
+
+    def clone(self, name):
+        dst = self.home / "share" / name
+        for part in ("bin", "core", "adapters"):
+            shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
+        return dst
+
+    def test_a_moved_clone_reached_through_their_link(self):
+        dst = self.clone("my-todo")
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.home / ".local/bin/agenda").symlink_to(dst / "bin/agenda")
+        linked = {"command": str(self.home / ".local/bin/agenda"), "args": ["mcp"]}
+        self.write(".cursor/mcp.json", {"mcpServers": {"agenda": linked}})
+        self.agenda("setup", "--yes", "--agent", "cursor", bin=dst / "bin/agenda")
+        self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"], linked)
+        moved = dst.rename(dst.parent / "my-todo-2")  # their link now points at nothing, but still says where
+        d = self.agenda("doctor", "--agent", "cursor", bin=moved / "bin/agenda").stdout
+        self.assertEqual(d.count("which is gone"), 2, d)
+        self.assertNotIn("in the way", d)
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "cursor", bin=moved / "bin/agenda").returncode, 0)
+        self.assertRegex(self.agenda("doctor", "--agent", "cursor", bin=moved / "bin/agenda").stdout, r"cursor\s+wired")
+
+    def test_without_setups_note_old_entries_are_pointed_out_not_touched(self):
+        self.fake("pi", "opencode")
+        dst = self.clone("my-todo")
+        self.write(".cursor/mcp.json", {})
+        agents = ("--agent", "cursor,pi,opencode")
+        self.agenda("setup", "--yes", *agents, bin=dst / "bin/agenda")
+        moved = dst.rename(dst.parent / "my-todo-2")
+        lost = {"XDG_STATE_HOME": str(self.home / "elsewhere")}  # the note of what setup wired isn't there any more
+        d = self.agenda("doctor", *agents, bin=moved / "bin/agenda", **lost).stdout
+        self.assertNotIn("which is gone", d)  # can't be known to be ours
+        self.assertIn(f"cursor       note: a hook in ~/.cursor/hooks.json runs {dst}/bin/agenda, which is missing", d)
+        self.assertIn(f"opencode     note: the plugin list in ~/.config/opencode/opencode.json names {dst}, which is missing", d)
+        self.assertIn(f"pi           note: Pi lists the package {dst}, which is missing", d)
+        self.assertIn("remove it by hand", d)
+        r = self.agenda("setup", "--yes", "--agent", "cursor", bin=moved / "bin/agenda", **lost)
+        self.assertEqual(r.returncode, 1)  # the old server may be anyone's
+        hooks = self.read(".cursor/hooks.json")
+        u = self.agenda("uninstall", "--yes", *agents, bin=moved / "bin/agenda", **lost).stdout
+        self.assertEqual(u.count(" note: "), 3, u)
+        self.assertEqual(self.read(".cursor/hooks.json"), hooks)
+        self.assertEqual(self.read(".config/opencode/opencode.json")["plugin"], [str(dst)])
+
+    def test_setup_says_when_it_cant_keep_its_note(self):
+        (self.home / ".codeium/windsurf").mkdir(parents=True)
+        self.write("not-a-folder", "x")
+        r = self.agenda("setup", "--yes", "--agent", "windsurf", XDG_STATE_HOME=str(self.home / "not-a-folder"))
+        self.assertIn("couldn't write", r.stdout)
+        self.assertIn("remove its old entries by hand", r.stdout)
+        self.assertRegex(r.stdout, r"windsurf\s+done")
+        self.assertNotIn("couldn't write", self.agenda("setup", "--yes", "--agent", "windsurf").stdout)
 
     def test_another_tools_agenda_that_has_since_gone_is_not_a_moved_clone(self):
         tool = self.home / "other-calendar/bin/agenda"  # was another program; uninstalled since, its entries left behind
@@ -1768,8 +1818,19 @@ class SetupSafety(SetupCase):
         self.assertRegex(self.agenda("doctor", "--agent", "codex", **project).stdout, r"codex\s+partial\s+\(server: missing\)")
         # the agenda plugin's server shows in Codex's list too: it is not a second copy in the config
         self.write(".codex/config.toml", 'x = {\n  agenda = 1\n}\n[plugins."agenda@hermes-agenda"]\nenabled = true\n')
-        plugin = {"FAKE_CODEX_LIST": listed("/cache/agenda/bin/agenda", ["mcp"], PLUGIN_ROOT="/cache/agenda")}
+        cache = self.home / ".codex/plugins/cache/hermes-agenda/agenda/1.2.0"
+        plugin = {"FAKE_CODEX_LIST": listed(str(cache / "bin/agenda"), ["mcp"], PLUGIN_ROOT=str(cache))}
         self.assertRegex(self.agenda("doctor", "--agent", "codex", **plugin).stdout, r"codex\s+wired\s+every turn \(tool from the plugin\)")
+        self.assertNotIn("in the way", self.agenda("doctor", "--agent", "codex", **plugin).stdout)
+        # someone else's server that happens to set PLUGIN_ROOT is not that plugin
+        theirs = 'mcp_servers = {\n  agenda = { command = "/bin/echo", args = ["x"], env = { PLUGIN_ROOT = "/opt/other-calendar" } }\n}\n'
+        self.write(".codex/config.toml", theirs)
+        other = {"FAKE_CODEX_LIST": listed("/bin/echo", ["x"], PLUGIN_ROOT="/opt/other-calendar")}
+        r = self.agenda("setup", "--yes", "--agent", "codex", **other)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't this one", r.stdout)
+        self.assertNotIn("mcp add", self.calls())
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), theirs)
 
     def test_agent_names(self):
         self.fake("agy")

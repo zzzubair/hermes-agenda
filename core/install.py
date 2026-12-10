@@ -107,12 +107,17 @@ def _clones_file():
 
 
 def _remember():
-    """Note where this clone lives, so a later setup can tell its own leftovers after a move."""
+    """Note where this clone lives, so a later setup can tell its own leftovers after a move.
+    False when the note can't be written."""
     f, known = _clones_file(), _clones()
-    if str(ROOT) not in known:
-        with contextlib.suppress(OSError):
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text("".join(f"{c}\n" for c in [*known, str(ROOT)]), encoding="utf-8")
+    if str(ROOT) in known:
+        return True
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("".join(f"{c}\n" for c in [*known, str(ROOT)]), encoding="utf-8")
+    except OSError:
+        return False
+    return True
 
 
 def _clones():
@@ -195,7 +200,9 @@ def _clone_bin(path):
     if not isinstance(path, str) or not os.path.isabs(path) or not path.endswith("/bin/agenda"):
         return None
     if not os.path.exists(path):
-        return "gone" if _was_ours(Path(path).parent.parent) else None
+        there = os.path.realpath(path)  # a link of theirs (~/.local/bin/agenda) still says where the clone was
+        there = there if there.endswith("/bin/agenda") else path
+        return "gone" if _was_ours(Path(there).parent.parent) else None
     return "ok" if (Path(os.path.realpath(path)).parent.parent / "core" / "agenda.py").is_file() else None
 
 
@@ -217,21 +224,47 @@ def _words(command):
     return None if any(w and not w.strip("();<>|&") for w in words) else words
 
 
-def _hook_bin(command):
-    """The bin/agenda path in a hook command that is setup's: nothing but `<clone>/bin/agenda hook
-    <agent>`, give or take plain `NAME=value` settings in front. None for anything else: a plugin
-    manifest's `${ROOT}/bin/agenda`, another program called agenda, ours inside a longer line, or
-    a line that runs something first (`MSG=$(notify) ...`)."""
+def _hook_path(command):
+    """The program in a hook command of the shape setup writes: nothing but `<absolute>/bin/agenda
+    hook <agent>`, give or take plain `NAME=value` settings in front. None for anything else: a
+    plugin manifest's `${ROOT}/bin/agenda`, a longer line with ours inside it, or a line that runs
+    something first (`MSG=$(notify) ...`). Whose program it is isn't decided here."""
     t = _words(command)
     while t and re.match(r"^[A-Za-z_]\w*=", t[0]):
         t = t[1:]
-    if not t or len(t) != 3 or t[1] != "hook" or t[2] not in HOSTS or not _clone_bin(t[0]):
+    if not t or len(t) != 3 or t[1] != "hook" or t[2] not in HOSTS or not os.path.isabs(t[0]) or not t[0].endswith("/bin/agenda"):
         return None
     quoted = shlex.quote(t[0])  # a path the shell would expand (`/home/$USER/...`) is theirs, not what setup wrote
     if quoted != t[0] and quoted not in command:
         return None
     rest = command.replace(quoted, "", 1)
     return None if "`" in rest or "$(" in rest else t[0]
+
+
+def _hook_bin(command):
+    """The bin/agenda path in a hook command that is setup's: the shape setup writes, running a
+    clone of this plugin (or one setup wired that has since moved). Another program called agenda
+    is not."""
+    path = _hook_path(command)
+    return path if path and _clone_bin(path) else None
+
+
+def _stray_hooks(path):
+    """Notes on hooks in a file that have the shape of setup's but run a bin/agenda that is missing
+    and that setup has no record of wiring. They're left alone, so they are at least pointed out."""
+    try:
+        hooks = _read(path).get("hooks")
+    except SetupError:
+        return []
+    found = []
+    for groups in (hooks.values() if isinstance(hooks, dict) else ()):
+        for g in groups if isinstance(groups, list) else ():
+            inner = g["hooks"] if isinstance(g, dict) and isinstance(g.get("hooks"), list) else []
+            for h in [g, *inner]:
+                p = _hook_path(h.get("command")) if isinstance(h, dict) else None
+                if p and not os.path.exists(p) and not _clone_bin(p):
+                    found.append(f"a hook in {_short(path)} runs {p}, which is missing")
+    return list(dict.fromkeys(found))
 
 
 def _is_ours(entry):
@@ -446,6 +479,12 @@ class Agent:
         """What still gives this agent agenda when nothing of setup's does, for uninstall to mention."""
         return ""
 
+    def strays(self):
+        """Notes on broken entries that look like a moved clone's but that setup has no record of
+        wiring (the note in ~/.local/state/agenda/clones is gone, or was never written): they are
+        never touched, so doctor and uninstall point them out."""
+        return []
+
     def remove(self):
         return []
 
@@ -516,6 +555,9 @@ class JsonAgent(Agent):
 
     def has(self):
         return _has(self._parts())
+
+    def strays(self):
+        return _stray_hooks(self.hook_file()) if self.hook else []
 
     def _clear(self, f):
         try:
@@ -613,6 +655,9 @@ class Claude(Agent):
 
     def has(self):
         return _has(self._parts())
+
+    def strays(self):
+        return _stray_hooks(self.settings())
 
     def _unserve(self):
         state = self._parts()["server"]
@@ -843,7 +888,10 @@ class Codex(Agent):
         for s in data:
             if isinstance(s, dict) and s.get("name") == "agenda":
                 t = _obj(s.get("transport"))
-                if "PLUGIN_ROOT" in _obj(t.get("env")):
+                root = _obj(t.get("env")).get("PLUGIN_ROOT")
+                kept = os.path.realpath(self.dir() / "plugins") + os.sep  # where Codex keeps the plugins it installed
+                if isinstance(root, str) and os.path.realpath(root).startswith(kept) \
+                        and isinstance(t.get("command"), str) and os.path.realpath(t["command"]).startswith(kept):
                     return (None,)  # the agenda plugin's own server, not one in the config
                 if t.get("type") != "stdio" or not isinstance(t.get("command"), str):
                     return (("", []),)
@@ -901,6 +949,9 @@ class Codex(Agent):
 
     def theirs(self):
         return "the agenda plugin (from Codex's plugin manager) still gives it the tool" if self.plugin() else ""
+
+    def strays(self):
+        return _stray_hooks(self.hooks())
 
     def _unserve(self):
         if self.server() not in (None, FOREIGN):
@@ -1140,6 +1191,14 @@ class OpenCode(Agent):
             return ("wired", "") if self._here(mine[0]) else ("wired", f"from {p}")
         return ("wired", f"as {other[0]}") if other else ("off", "")
 
+    def strays(self):
+        try:
+            gone = [_local(self._spec(e)) for e in self._lists(_read(self.file()))]
+        except SetupError:
+            return []
+        return [f"the plugin list in {_short(self.file())} names {p}, which is missing"
+                for p in gone if p and not os.path.exists(p) and not _was_ours(p)]
+
     def has(self):
         try:
             return any(self._mine(e) for e in self._lists(_read(self.file())))
@@ -1233,6 +1292,12 @@ class Pi(Agent):
             return False
         mine, gone, _ = self._sort()
         return bool(mine or gone)
+
+    def strays(self):
+        if not self.found():
+            return []
+        return [f"Pi lists the package {folder}, which is missing" for _, folder, local in self.packages()
+                if local and folder and not os.path.exists(folder) and not _was_ours(folder)]
 
     def remove(self):
         mine, gone, _ = self._sort()
@@ -1419,6 +1484,16 @@ def _check(a):
         return "problem", f"can't check: {type(e).__name__}: {e}"
 
 
+def _strays(agents):
+    for a in agents:
+        try:
+            notes = a.strays()
+        except Exception:
+            notes = []
+        for n in notes:
+            print(f"  {a.id:<12} note: {n}; setup has no record of wiring it, so it's left alone (remove it by hand if it's a leftover)")
+
+
 def setup(agents=None, yes=False, dry_run=False):
     chosen, bad = _pick(agents)
     if bad:
@@ -1443,7 +1518,9 @@ def setup(agents=None, yes=False, dry_run=False):
         print("  hermes       not wired here: `hermes plugins install agenda` then `hermes plugins enable agenda`")
     if dry_run or not _confirm("Apply?", yes):
         return 0
-    _remember()
+    if not _remember():
+        print(f"note: couldn't write {_short(_clones_file())}; without it a later setup can't tell this clone's entries "
+              "apart from another tool's, so if you move the clone, remove its old entries by hand")
     failed = _each(chosen, lambda a: a.install(), "done")
     if _backup_dir().exists():
         print(f"backups of changed config files: {_short(_backup_dir())}")
@@ -1465,6 +1542,7 @@ def doctor(agents=None):
         state, detail = _check(a)
         problems += state in ("partial", "problem")
         print(f"  {a.id:<12} {state:<8} {a.shows if state == 'wired' else ''}" + (f" ({detail})" if detail else ""))
+    _strays(chosen)
     return 1 if problems else 0
 
 
@@ -1496,4 +1574,5 @@ def uninstall(agents=None, yes=False):
             print(f"  {a.id:<12} still installed {detail or 'another way'}: not setup's, so left alone")
         elif a not in ours and a.theirs():  # (one we just removed from has said so itself)
             print(f"  {a.id:<12} {a.theirs()}: not setup's, so left alone")
+    _strays(chosen)
     return 1 if failed else 0

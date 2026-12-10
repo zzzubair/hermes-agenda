@@ -62,6 +62,7 @@ It only adds its own entries, and everything else in those files stays as it was
 - A hook counts as setup's only when it is exactly what setup writes: `<clone>/bin/agenda hook <agent>` and nothing else on the line. A plugin's own agenda hook, or a longer command of yours that happens to call agenda, is never changed or removed.
 - An agent that already has agenda from its plugin manager is left as it is, and `uninstall` doesn't remove that install. The exception is Codex, whose plugins can't carry hooks, so setup adds just the hook.
 - Running setup again changes nothing that is already right.
+- Setup notes the clones it has wired in `~/.local/state/agenda/clones`, which is how a moved clone's old entries are known to be its own. Without that note, an entry pointing at a missing folder is left alone and `doctor` points it out for you to remove.
 
 Codex asks you to trust a new hook the next time it starts; until you do, `codex exec` skips it.
 
