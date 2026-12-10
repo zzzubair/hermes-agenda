@@ -820,6 +820,8 @@ def _toml_off(text, name="agenda"):
     """`enabled = false` on the `name` MCP server, where it is written as a table of its own."""
     for path, _, lines in _toml_tables(text):
         if path == ["mcp_servers", name]:
+            if any('"""' in line or "'''" in line for line in lines):
+                return False  # a string over several lines: what looks like the setting may be inside it
             for line in lines:
                 k, v = _toml_line(line)
                 if k == ["enabled"] and re.match(r"^\s*false\s*(?:#.*)?$", v):
@@ -968,8 +970,8 @@ class Codex(Agent):
 
     def _switch_on(self):
         def texts(text):
-            for m in re.finditer(r"\benabled(\s*=\s*)false\b", text):  # whichever of these is the server's
-                yield text[:m.start()] + "enabled" + m[1] + "true" + text[m.end():]
+            for m in re.finditer(r"""(\benabled["']?\s*=\s*)false\b""", text):  # whichever of these is the server's
+                yield text[:m.start()] + m[1] + "true" + text[m.end():]
         return self._retouch(texts, lambda s: s.__setitem__("enabled", True), lambda: not self.off())
 
     def server(self):

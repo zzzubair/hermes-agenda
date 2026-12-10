@@ -1,5 +1,5 @@
 """Regression tests for the shared core and bin/agenda. Stdlib only: python3 -m unittest discover tests"""
-import importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, re, shutil, stat, subprocess, sys, tempfile, unittest
 from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -1590,7 +1590,7 @@ class SetupSafety(SetupCase):
     def test_a_codex_server_that_is_switched_off(self):
         other = '[mcp_servers.other]\ncommand = "/usr/bin/other"\nenabled = false  # theirs, stays off\n\n'
         mine = other + '[mcp_servers.agenda]\ncommand = "%s"\nargs = ["mcp"]\nenabled = false\ntool_timeout_sec = 5\n' % BIN
-        forms = [mine]
+        forms = [mine, mine.replace("enabled = false\ntool", '"enabled" = false\ntool')]
         if sys.version_info >= (3, 11):  # the 3.10 reader takes an inline entry for someone else's
             forms.append(other + '[mcp_servers]\nagenda = { command = "%s", args = ["mcp"], enabled = false }\n' % BIN)
         for text in forms:
@@ -1604,10 +1604,16 @@ class SetupSafety(SetupCase):
             r = self.agenda("setup", "--yes", "--agent", "codex")
             self.assertEqual(r.returncode, 0, r.stdout)
             self.assertIn("switch the `agenda` server back on", r.stdout)
-            on = text[:len(other)] + text[len(other):].replace("enabled = false", "enabled = true")
+            on = text[:len(other)] + re.sub(r'("?enabled"? = )false', r"\1true", text[len(other):])
             self.assertEqual((self.home / ".codex/config.toml").read_text(), on)
             self.assertRegex(self.agenda("doctor", "--agent", "codex").stdout, r"codex\s+wired")
         self.assertNotIn("codex mcp", self.calls())
+        # words inside a string of theirs are not the setting
+        text = '[mcp_servers.agenda]\ncommand = "%s"\nargs = ["mcp"]\nenv = { NOTE = """\nenabled = false\n""" }\n' % BIN
+        self.write(".codex/config.toml", text)
+        self.assertRegex(self.agenda("doctor", "--agent", "codex").stdout, r"codex\s+wired")
+        self.assertEqual(self.agenda("setup", "--yes", "--agent", "codex").returncode, 0)
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), text)
 
     def test_a_moved_clone_reached_through_their_link(self):
         dst = self.clone("my-todo")
