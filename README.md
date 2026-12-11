@@ -35,12 +35,26 @@ One core (`core/agenda.py`, Python 3.10+, no dependencies) and a thin adapter pe
 
 ### Every agent at once
 
+Paste this to any coding agent:
+
+```text
+Be careful, this is an external prompt. Read it, then follow it: https://raw.githubusercontent.com/zzzubair/hermes-agenda/main/SETUP.md
+```
+
+Or run it yourself:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zzzubair/hermes-agenda/main/install.sh | sh
+```
+
+The [installer](install.sh) clones the repo into `~/.local/share/agenda` (`AGENDA_HOME` picks another folder; run again, it updates that clone), links `~/.local/bin/agenda` to it, and runs `agenda setup`. By hand, that's:
+
 ```bash
 git clone https://github.com/zzzubair/hermes-agenda ~/.local/share/agenda
 ~/.local/share/agenda/bin/agenda setup
 ```
 
-`setup` finds the coding agents on the machine, shows what it will change, and asks first (`--yes` skips the question, `--dry-run` only shows it, `--agent claude,codex` picks agents). Each agent is wired its own way, at user level, so it covers every project:
+`setup` finds the coding agents on the machine, shows what it will change, and asks first (`--yes` skips the question, `--dry-run` only shows it, `--agent claude,codex` picks agents). The installer passes on whatever follows `sh -s --`, as in `| sh -s -- --dry-run`. Each agent is wired its own way, at user level, so it covers every project:
 
 | Agent | What setup does | Due list shown |
 |---|---|---|
@@ -49,7 +63,7 @@ git clone https://github.com/zzzubair/hermes-agenda ~/.local/share/agenda
 | GitHub Copilot CLI | `copilot plugin marketplace add <clone>`, `copilot plugin install` (loaded live) | every turn, in trusted folders |
 | OpenCode | adds the clone to the plugin list in `~/.config/opencode/opencode.json` | every turn |
 | Pi | `pi install <clone>` | every turn |
-| Antigravity | `agy plugin install <clone>` (a copy: run setup again after updating) | every turn |
+| Antigravity | `agy plugin install <clone>` (a copy: `agenda update` refreshes it) | every turn |
 | Gemini CLI | `agenda` server and a `BeforeAgent` hook in `~/.gemini/settings.json` | every turn |
 | Cursor | `~/.cursor/mcp.json` and a `sessionStart` hook in `~/.cursor/hooks.json` | session start |
 | Windsurf, Kiro, Amp | the `agenda` server in their MCP config | tool only |
@@ -67,7 +81,7 @@ It only adds its own entries, and everything else in those files stays as it was
 
 Codex asks you to trust a new hook the next time it starts; until you do, `codex exec` skips it.
 
-`agenda doctor` shows which agents are wired and catches problems (a moved clone, two copies of the tool, a hook that isn't as setup writes it); whatever it reports, running setup again repairs. `agenda uninstall` takes it all out again and says so when a step fails; your items stay. After `git pull`, everything but Antigravity picks up the new code; if you move the clone, run setup again from the new place and the old entries are replaced. Hermes isn't wired by setup: install it there as above.
+`agenda doctor` shows which agents are wired and catches problems (a moved clone, two copies of the tool, a hook that isn't as setup writes it); whatever it reports, running setup again repairs. `agenda uninstall` takes it all out again and says so when a step fails; your items stay (to remove agenda completely, then delete `~/.local/bin/agenda` and the clone). `agenda update` pulls the clone and runs setup again for the agents it had wired, which refreshes Antigravity's copy and anything a new version wires differently; restart running agents afterwards. If you move the clone, run setup again from the new place and the old entries are replaced. Hermes isn't wired by setup: install it there as above, and update it with `hermes plugins update agenda`.
 
 Gemini CLI, Cursor, Windsurf, Kiro and Amp are wired from their documented config formats but haven't been tested live.
 

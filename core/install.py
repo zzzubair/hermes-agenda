@@ -9,7 +9,7 @@ user-level, so one setup covers every project; the hooks pass the working direct
 still sees only its own list. Re-run setup after moving the clone; `git pull` is enough otherwise.
 Stdlib only.
 """
-import contextlib, json, os, re, shlex, shutil, stat, subprocess, tempfile
+import contextlib, json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
 from urllib.parse import unquote
 from pathlib import Path
 
@@ -1529,9 +1529,14 @@ def _pick(names):
     return [known[n] for n in dict.fromkeys(want) if n in known], [n for n in want if n not in known]
 
 
+def _managed():
+    """This copy is one a plugin manager keeps (and may replace) rather than a clone of the user's."""
+    return any(p in str(ROOT) for p in ("/plugins/cache/", "/node_modules/", "/.cache/"))
+
+
 def _where_warning():
     s = str(ROOT)
-    if any(p in s for p in ("/plugins/cache/", "/node_modules/", "/.cache/")) or s.startswith(("/tmp/", "/var/folders/")):
+    if _managed() or s.startswith(("/tmp/", "/var/folders/")):
         return (f"warning: this copy lives in {s}, which can be cleaned up or replaced; clone the repo somewhere "
                 "lasting (such as ~/.local/share/agenda) and run setup from there")
     return ""
@@ -1632,6 +1637,53 @@ def doctor(agents=None):
         print(f"  {a.id:<12} {state:<8} {a.shows if state == 'wired' else ''}" + (f" ({detail})" if detail else ""))
     _strays(chosen)
     return 1 if problems else 0
+
+
+def update():
+    """Pull this clone, then let the new code wire itself into the agents setup wired here (Antigravity
+    keeps a copy, and a new version may wire an agent differently)."""
+    print(f"agenda update: {_short(ROOT)}")
+    if _managed():
+        print("  this copy belongs to a plugin manager: update it where it came from")
+        return 1
+    ok, top = _run("git", "-C", str(ROOT), "rev-parse", "--show-toplevel")
+    if not ok or os.path.realpath(top.strip()) != os.path.realpath(ROOT):
+        print("  this copy isn't a git clone, so there's nothing to pull: update it the way it was installed")
+        return 1
+
+    def has(a):
+        try:
+            return a.found() and a.has()
+        except Exception:
+            return False
+    wired = [a.id for a in AGENTS if has(a)]
+    old = _run("git", "-C", str(ROOT), "rev-parse", "HEAD")[1].strip()
+    ok, out = _run("git", "-C", str(ROOT), "pull", "--ff-only", "--quiet", timeout=300)
+    if not ok:
+        print("  git pull failed, so nothing was changed:")
+        print("".join(f"    {l}\n" for l in out.strip().splitlines()[-8:]), end="")
+        return 1
+    new = _run("git", "-C", str(ROOT), "rev-parse", "HEAD")[1].strip()
+    if new == old:
+        print("  already up to date")
+    else:
+        log = _run("git", "-C", str(ROOT), "log", "--format=%h %s", f"{old}..{new}")[1].strip().splitlines()
+        print(f"  {len(log)} new commit{'s' if len(log) != 1 else ''}:")
+        for line in log[:10]:
+            print(f"    {line[:100]}")
+        if len(log) > 10:
+            print("    ...")
+    if shutil.which("hermes"):
+        print("  hermes keeps its own copy: `hermes plugins update agenda`")
+    if not wired:
+        print("  no agents here were wired by setup: `agenda setup` wires them")
+        return 0
+    print()
+    sys.stdout.flush()  # the new code, not this one, does the wiring
+    r = subprocess.run([sys.executable, str(BIN), "setup", "--yes", "--agent", ",".join(wired)])
+    if r.returncode == 0 and new != old:
+        print("restart running agents to load the new version")
+    return r.returncode
 
 
 def uninstall(agents=None, yes=False):

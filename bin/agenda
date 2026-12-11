@@ -6,6 +6,7 @@
   agenda doctor [--agent a,b]     show which agents are wired and whether each still works
   agenda uninstall [--agent a,b] [--yes]
                                   take agenda out of them again (items stay in the store)
+  agenda update                   pull this clone and rewire the agents setup wired
   agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
   agenda hook claude|codex|agy|copilot|cursor|gemini
                                   per-turn hook: reads the hook JSON on stdin, prints that agent's reply
@@ -308,6 +309,10 @@ if __name__ == "__main__":
         mcp()
     elif cmd[0] in ("setup", "doctor", "uninstall"):
         sys.exit(manage(cmd[0], cmd[1:]))
+    elif cmd[0] == "update":
+        if cmd[1:]:
+            sys.exit(f"agenda update: unexpected argument {cmd[1]!r} (agenda --help)")
+        sys.exit(_load("install").update())
     elif cmd[0] == "schema":
         print(json.dumps(_schema()))
     elif cmd[0] == "call":

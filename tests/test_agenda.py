@@ -1270,6 +1270,12 @@ class SetupCase(unittest.TestCase):
         """Note folders as clones setup once wired, the way setup itself does."""
         self.write(".local/state/agenda/clones", "".join(f"{c}\n" for c in clones))
 
+    def clone(self, name):
+        dst = self.home / "share" / name
+        for part in ("bin", "core", "adapters"):
+            shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
+        return dst
+
     def inst(self):
         """core/install.py as a module, for the parts that are easier to ask directly."""
         spec = importlib.util.spec_from_file_location("agenda_install_test", ROOT / "core" / "install.py")
@@ -1558,12 +1564,6 @@ class SetupSafety(SetupCase):
         self.assertEqual(self.agenda("doctor", "--agent", "claude,cursor", bin=moved / "bin/agenda").stdout.count(" wired"), 2)
         self.assertEqual(len(self.ours(self.read(".claude/settings.json"))), 1)
         self.assertEqual(self.read(".cursor/mcp.json")["mcpServers"]["agenda"]["command"], str(moved / "bin/agenda"))
-
-    def clone(self, name):
-        dst = self.home / "share" / name
-        for part in ("bin", "core", "adapters"):
-            shutil.copytree(ROOT / part, dst / part, ignore=shutil.ignore_patterns("__pycache__"))
-        return dst
 
     def test_a_moved_clone_keeps_what_they_set_on_the_server(self):
         dst = self.clone("my-todo")
@@ -2164,6 +2164,142 @@ class Manifests(unittest.TestCase):
                     for p in ("plugin.json", "package.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json")}
         versions.add(next(l.split(":", 1)[1].strip().strip('"') for l in (ROOT / "plugin.yaml").read_text().splitlines() if l.startswith("version:")))
         self.assertEqual(len(versions), 1, versions)
+
+
+class InstallAndUpdate(SetupCase):
+    """install.sh and `agenda update`, against a git repo made from this checkout."""
+    GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.home / "src"
+        shutil.copytree(ROOT, self.src, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+        self.git("init", "-q", "-b", "main")
+        self.commit("first")
+        self.dest = self.home / ".local/share/agenda"
+
+    def git(self, *args, cwd=None):
+        r = subprocess.run(["git", *args], cwd=cwd or self.src, capture_output=True, text=True, env={**self.env, **self.GIT})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def commit(self, subject, cwd=None, file="NOTES"):
+        with open((cwd or self.src) / file, "a") as f:
+            f.write(subject + "\n")
+        self.git("add", "-A", cwd=cwd)
+        self.git("commit", "-qm", subject, cwd=cwd)
+
+    def install(self, *args, **env):
+        # a session of its own: no terminal to ask on, wherever the tests run
+        return subprocess.run(["sh", str(ROOT / "install.sh"), *args], capture_output=True, text=True, cwd=self.home,
+                              env={**self.env, "AGENDA_REPO": str(self.src), **env}, timeout=120,
+                              stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def test_install_clones_links_and_runs_setup(self):
+        r = self.install("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"cloning {self.src} into {self.dest}", r.stdout)
+        self.assertTrue((self.dest / "core/agenda.py").is_file())
+        link = self.home / ".local/bin/agenda"
+        self.assertEqual(os.readlink(link), str(self.dest / "bin/agenda"))
+        self.assertIn("isn't on your PATH", r.stdout)
+        self.assertRegex(r.stdout, r"claude\s+add a UserPromptSubmit hook")
+        self.assertFalse((self.home / ".claude/settings.json").exists())  # only shown
+        r = self.install()  # nobody to ask
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("updating the clone", r.stdout)
+        self.assertIn("not a terminal: run again with --yes", r.stdout)
+        self.assertFalse((self.home / ".claude/settings.json").exists())
+        self.commit("second")
+        r = self.install("--yes", "--agent", "claude", PATH=f"{link.parent}:{self.env['PATH']}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("PATH", r.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.dest), self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.ours(self.read(".claude/settings.json"))[0]["command"], f"{self.dest}/bin/agenda hook claude")
+        d = self.agenda("doctor", "--agent", "claude", bin=link)
+        self.assertRegex(d.stdout, r"claude\s+wired")
+        self.assertIn("`agenda update` updates it", r.stdout)
+
+    def test_install_leaves_what_isnt_its_own(self):
+        other = self.home / "notes"
+        other.mkdir()
+        (other / "todo.txt").write_text("mine")
+        r = self.install("--yes", AGENDA_HOME=str(other))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't a clone of agenda", r.stderr)
+        self.assertEqual(os.listdir(other), ["todo.txt"])
+        self.assertFalse((self.home / ".local/bin").exists())
+        self.assertNotIn("agenda setup", r.stdout)
+        empty = self.home / "empty"
+        empty.mkdir()
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.home / ".local/bin/agenda").write_text("#!/bin/sh\n")  # another program of that name
+        r = self.install("--dry-run", AGENDA_HOME=str(empty))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((empty / "core/agenda.py").is_file())
+        self.assertIn("is already there and isn't this clone; left as is", r.stdout)
+        self.assertEqual((self.home / ".local/bin/agenda").read_text(), "#!/bin/sh\n")
+        self.assertIn("agenda setup", r.stdout)
+        self.write("bin/python3", '#!/bin/sh\n[ "$1" = -V ] && echo "Python 3.8.10"\nexit 1\n')
+        (self.home / "bin/python3").chmod(0o755)
+        r = self.install("--dry-run")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs Python 3.10 or later; python3 here is Python 3.8.10", r.stderr)
+        self.assertFalse(self.dest.exists())
+
+    def test_update_pulls_and_rewires(self):
+        self.fake("agy")
+        self.git("clone", "-q", str(self.src), str(self.dest), cwd=self.home)
+        bin = self.dest / "bin/agenda"
+        r = self.agenda("update", bin=bin)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("no agents here were wired by setup", r.stdout)
+        self.agenda("setup", "--yes", "--agent", "claude,antigravity", bin=bin)
+        log = self.calls()
+        r = self.agenda("update", bin=bin)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("already up to date", r.stdout)
+        self.assertRegex(r.stdout, r"claude\s+done")
+        self.assertRegex(r.stdout, r"antigravity\s+done")
+        self.assertEqual(self.calls()[len(log):].count("agy plugin install"), 1)  # its copy is refreshed
+        self.assertNotIn("restart", r.stdout)
+        self.commit("Fix the thing")
+        self.commit("Add another thing")
+        r = self.agenda("update", bin=bin)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("2 new commits:", r.stdout)
+        self.assertRegex(r.stdout, r"[0-9a-f]+ Add another thing\n\s+[0-9a-f]+ Fix the thing")
+        self.assertIn("restart running agents", r.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.dest), self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.agenda("doctor", "--agent", "claude,antigravity", bin=bin).stdout.count(" wired"), 2)
+        # a local commit of theirs and a new one upstream: git won't fast-forward, and nothing is touched
+        self.commit("mine", cwd=self.dest, file="LOCAL")
+        self.commit("upstream")
+        head, log = self.git("rev-parse", "HEAD", cwd=self.dest), self.calls()
+        r = self.agenda("update", bin=bin)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git pull failed, so nothing was changed", r.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.dest), head)
+        self.assertEqual([c for c in self.calls()[len(log):].splitlines() if " list" not in c], [])  # only asked, changed nothing
+        self.assertNotIn("agenda setup", r.stdout)
+
+    def test_update_only_pulls_a_clone_of_its_own(self):
+        plain = self.clone("plain")  # a copy, not a git clone
+        r = self.agenda("update", bin=plain / "bin/agenda")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't a git clone", r.stdout)
+        inside = self.home / "dotfiles"
+        shutil.copytree(self.src, inside / "agenda", ignore=shutil.ignore_patterns(".git"))
+        self.git("init", "-q", cwd=inside)  # a folder inside someone else's repo
+        r = self.agenda("update", bin=inside / "agenda/bin/agenda")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't a git clone", r.stdout)
+        self.git("clone", "-q", str(self.src), str(self.home / ".cache/x/agenda"), cwd=self.home)
+        r = self.agenda("update", bin=self.home / ".cache/x/agenda/bin/agenda")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("update it where it came from", r.stdout)
+        self.assertEqual(self.agenda("update", "now", bin=BIN).returncode, 1)
+        self.assertEqual(self.calls(), "")
 
 
 if __name__ == "__main__":
