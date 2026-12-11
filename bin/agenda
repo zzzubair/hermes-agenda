@@ -5,7 +5,8 @@
                                   wire agenda into every coding agent found on this machine
   agenda doctor [--agent a,b]     show which agents are wired and whether each still works
   agenda uninstall [--agent a,b] [--yes]
-                                  take agenda out of them again (items stay in the store)
+                                  take agenda out of every agent, however it was installed
+                                  (Hermes aside; items stay in the store)
   agenda update                   pull this clone, refresh Antigravity's copy, check the agents
   agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
   agenda hook claude|codex|agy|copilot|cursor|gemini

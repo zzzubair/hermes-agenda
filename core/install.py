@@ -607,6 +607,39 @@ class Claude(Agent):
         user = isinstance(entries, list) and any(isinstance(e, dict) and e.get("scope", "user") == "user" for e in entries)
         return user and enabled is not False
 
+    def _installs(self):
+        """Scopes this plugin is installed at by Claude Code's plugin manager, on or off. An entry whose
+        copy is there and isn't agenda is someone else's plugin of that name."""
+        try:
+            entries = _obj(_read(self.dir() / "plugins" / "installed_plugins.json").get("plugins")).get(PLUGIN)
+        except SetupError:
+            return []
+        scopes = []
+        for e in entries if isinstance(entries, list) else []:
+            if not isinstance(e, dict):
+                continue
+            copy = e.get("installPath")
+            if isinstance(copy, str) and os.path.isdir(copy) and not Path(copy, "core", "agenda.py").is_file():
+                continue
+            scopes.append(str(e.get("scope", "user")))
+        return scopes
+
+    def _market(self):
+        try:
+            return "hermes-agenda" in _obj(_read(self.dir() / "plugins" / "known_marketplaces.json"))
+        except SetupError:
+            return False
+
+    def _unplug(self):
+        if not ("user" in self._installs() or self._market()):
+            return
+        if not shutil.which("claude"):
+            raise SetupError(f"the `claude` CLI isn't on PATH, so remove the plugin with `claude plugin uninstall {PLUGIN}`")
+        if "user" in self._installs():
+            _must("claude plugin uninstall", "claude", "plugin", "uninstall", PLUGIN, "-s", "user")
+        if self._market():
+            _must("claude plugin marketplace remove", "claude", "plugin", "marketplace", "remove", "hermes-agenda")
+
     def _servers(self):
         return _read(self.mcp_config()).get("mcpServers")
 
@@ -657,7 +690,12 @@ class Claude(Agent):
         return "problem", "both the plugin and setup's hook or server: two copies; run `agenda uninstall --agent claude`"
 
     def has(self):
-        return _has(self._parts())
+        return _has(self._parts()) or "user" in self._installs() or self._market()
+
+    def theirs(self):
+        rest = sorted(set(self._installs()) - {"user"})
+        return (f"the agenda plugin is also installed for single projects ({', '.join(rest)} scope): "
+                f"remove it in each with `claude plugin uninstall {PLUGIN} -s <scope>`") if rest else ""
 
     def strays(self):
         return _stray_hooks(self.settings())
@@ -672,7 +710,7 @@ class Claude(Agent):
             _must("claude mcp remove", "claude", "mcp", "remove", "-s", "user", "agenda")
 
     def remove(self):
-        _all(lambda: _unhook(self.settings()), self._unserve)
+        _all(lambda: _unhook(self.settings()), self._unserve, self._unplug)
         return []
 
 
@@ -1032,11 +1070,39 @@ class Codex(Agent):
             return "partial", f"the `agenda` server is switched off (`enabled = false` in {_short(self.dir() / 'config.toml')}): run setup again"
         return state, detail
 
-    def has(self):
-        return _has(self._parts())
+    def _installs(self):
+        """(the agenda plugin is installed, its hermes-agenda marketplace is added), on or off, as
+        Codex lists them; from config.toml when Codex can't say."""
+        def ask(*args):
+            ok, out = _run("codex", *args, "--json", timeout=60, stderr=False, cwd=os.path.abspath(os.sep))
+            try:
+                return json.loads(out) if ok else None
+            except ValueError:
+                return None
+        text = self.config()[1]
+        if not shutil.which("codex"):
+            return PLUGIN in text, "hermes-agenda" in text
+        plugins = _obj(ask("plugin", "list")).get("installed")
+        markets = _obj(ask("plugin", "marketplace", "list")).get("marketplaces")
+        plugin = any(isinstance(p, dict) and p.get("pluginId") == PLUGIN for p in plugins) \
+            if isinstance(plugins, list) else PLUGIN in text
+        market = any(isinstance(m, dict) and m.get("name") == "hermes-agenda" for m in markets) \
+            if isinstance(markets, list) else "hermes-agenda" in text
+        return plugin, market
 
-    def theirs(self):
-        return "the agenda plugin (from Codex's plugin manager) still gives it the tool" if self.plugin() else ""
+    def _unplug(self):
+        plugin, market = self._installs()
+        if not (plugin or market):
+            return
+        if not shutil.which("codex"):
+            raise SetupError(f"the `codex` CLI isn't on PATH, so remove the plugin with `codex plugin remove {PLUGIN}`")
+        if plugin:
+            _must("codex plugin remove", "codex", "plugin", "remove", PLUGIN)
+        if market:
+            _must("codex plugin marketplace remove", "codex", "plugin", "marketplace", "remove", "hermes-agenda")
+
+    def has(self):
+        return _has(self._parts()) or any(self._installs())
 
     def strays(self):
         return _stray_hooks(self.hooks())
@@ -1048,8 +1114,8 @@ class Codex(Agent):
             _must("codex mcp remove", "codex", "mcp", "remove", "agenda")
 
     def remove(self):
-        _all(lambda: _unhook(self.hooks()), self._unserve)
-        return [self.theirs()] if self.theirs() else []
+        _all(lambda: _unhook(self.hooks()), self._unserve, self._unplug)
+        return []
 
 
 class Copilot(Agent):
@@ -1169,17 +1235,22 @@ class Copilot(Agent):
     def has(self):
         if not self.found():
             return False
-        market = self.market()
-        return self._here(market) or self._stale(market)
+        plugins = self._plugins()
+        return self.market() is not None or self.direct(plugins) or self.plugin(plugins) is not None
 
     def remove(self):
-        market = self.market()
+        """Every install of agenda: from this clone, another one, or GitHub, and a direct install."""
+        plugins = self._plugins()
+        market, direct = self.market(), self.direct(plugins)
         if self._stale(market):
             self._forget()
-        elif self._here(market):
-            if self.plugin():
+        elif market is not None or self.plugin(plugins):
+            if self.plugin(plugins):
                 _must("copilot plugin uninstall", "copilot", "plugin", "uninstall", PLUGIN)
-            _must("copilot plugin marketplace remove", "copilot", "plugin", "marketplace", "remove", "hermes-agenda")
+            if market is not None:
+                _must("copilot plugin marketplace remove", "copilot", "plugin", "marketplace", "remove", "hermes-agenda")
+        if direct:
+            _must("copilot plugin uninstall", "copilot", "plugin", "uninstall", "agenda")
         return []
 
 
@@ -1231,10 +1302,11 @@ class OpenCode(Agent):
                 raise SetupError(f"`{k}` in {_short(self.file())} isn't a list; left as is")
         return [e for k in self.KEYS for e in data.get(k, [])]
 
-    def _drop(self, data):
+    def _drop(self, data, every=False):
+        """Take this plugin's folders out of the plugin lists; every: its packages (github:...) too."""
         changed = False
         for k in self.KEYS:
-            keep = [e for e in data.get(k, []) if not self._mine(e)]
+            keep = [e for e in data.get(k, []) if not (self._mine(e) or (every and self._other(e)))]
             if k in data and len(keep) != len(data[k]):
                 changed = True
                 if keep:
@@ -1289,16 +1361,16 @@ class OpenCode(Agent):
 
     def has(self):
         try:
-            return any(self._mine(e) for e in self._lists(_read(self.file())))
+            return any(self._mine(e) or self._other(e) for e in self._lists(_read(self.file())))
         except SetupError:  # can't parse it: if we're in it, uninstall should say it couldn't take us out
-            return _mentions(self.file(), str(ROOT), *_clones())
+            return _mentions(self.file(), "hermes-agenda", str(ROOT), *_clones())
 
     def remove(self):
         f = self.file()
         if f.exists():
             data = _read(f)
             self._lists(data)
-            if self._drop(data):
+            if self._drop(data, every=True):
                 _write(f, data)
         return []
 
@@ -1378,8 +1450,7 @@ class Pi(Agent):
     def has(self):
         if not self.found():
             return False
-        mine, gone, _ = self._sort()
-        return bool(mine or gone)
+        return any(self._sort())
 
     def strays(self):
         if not self.found():
@@ -1388,9 +1459,9 @@ class Pi(Agent):
                 if local and folder and not os.path.exists(folder) and not _was_ours(folder)]
 
     def remove(self):
-        mine, gone, _ = self._sort()
-        for folder in dict.fromkeys(mine + gone):  # Pi matches a local package by the path it was given
-            _must("pi remove", "pi", "remove", folder)
+        mine, gone, other = self._sort()  # other: from GitHub or npm, or another clone
+        for source in dict.fromkeys(mine + gone + other):  # Pi matches a package by the source it was given
+            _must("pi remove", "pi", "remove", source)
         return []
 
 
@@ -1719,13 +1790,15 @@ def uninstall(agents=None, yes=False):
         if not _confirm("Remove?", yes):
             return 0
     failed = _each(ours, lambda a: a.remove(), "removed")
-    for a in chosen:  # an install setup didn't make (a plugin manager's) is the user's to remove
+    for a in chosen:  # what uninstall can't reach from here
         if has(a):
             continue
         state, detail = _check(a)
         if state == "wired":
-            print(f"  {a.id:<12} still installed {detail or 'another way'}: not setup's, so left alone")
-        elif a not in ours and a.theirs():  # (one we just removed from has said so itself)
-            print(f"  {a.id:<12} {a.theirs()}: not setup's, so left alone")
+            print(f"  {a.id:<12} still has agenda {detail or 'another way'}: remove it there")
+        elif a.theirs():
+            print(f"  {a.id:<12} {a.theirs()}")
+    if shutil.which("hermes"):
+        print("  hermes       not touched: `hermes plugins remove agenda` takes it out of Hermes")
     _strays(chosen)
     return 1 if failed else 0
