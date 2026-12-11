@@ -717,8 +717,10 @@ class Claude(Agent):
         other = sorted({pid for pid, *_, ours in self._entries() if not ours})
         notes = []
         if lost:
-            notes.append(f"the agenda plugin is still listed for {', '.join(p or '(unknown)' for p in lost)}, which is gone: "
-                         f"`claude plugin marketplace remove hermes-agenda` clears it")
+            where = ', '.join(p or '(unknown)' for p in lost)
+            notes.append(f"the agenda plugin is still listed for {where}, which is gone: "
+                         + ("harmless, and only removing the hermes-agenda marketplace clears it, which would take the rest with it"
+                            if other else "`claude plugin marketplace remove hermes-agenda` clears it"))
         if other:
             notes.append(f"the hermes-agenda marketplace also holds {', '.join(other)}, which isn't this plugin, so it stays")
         return "; ".join(notes)
@@ -919,6 +921,8 @@ class Codex(Agent):
             return None, text
 
     def plugin(self):
+        if self._foreign_copy():
+            return False
         data, text = self.config()
         if data is not None:
             return _obj(_obj(data.get("plugins")).get(PLUGIN)).get("enabled") is True
@@ -1096,9 +1100,15 @@ class Codex(Agent):
             return "partial", f"the `agenda` server is switched off (`enabled = false` in {_short(self.dir() / 'config.toml')}): run setup again"
         return state, detail
 
+    def _foreign_copy(self):
+        """Codex's copy of an `agenda@hermes-agenda` plugin is there and isn't agenda: someone else's."""
+        cache = self.dir() / "plugins" / "cache" / "hermes-agenda" / "agenda"
+        return cache.is_dir() and not any(Path(v, "core", "agenda.py").is_file() for v in cache.iterdir())
+
     def _installs(self):
-        """(the agenda plugin is installed, its hermes-agenda marketplace is added), on or off, as
-        Codex lists them; from config.toml when Codex can't say."""
+        """(this plugin is installed, its hermes-agenda marketplace can go, others), on or off, as
+        Codex lists them (from config.toml when Codex can't say). others: what else is from that
+        marketplace, or the reason it isn't this plugin's, which keeps the marketplace."""
         def ask(*args):
             ok, out = _run("codex", *args, "--json", timeout=60, stderr=False, cwd=os.path.abspath(os.sep))
             try:
@@ -1106,18 +1116,27 @@ class Codex(Agent):
             except ValueError:
                 return None
         text = self.config()[1]
-        if not shutil.which("codex"):
-            return PLUGIN in text, "hermes-agenda" in text
-        plugins = _obj(ask("plugin", "list")).get("installed")
-        markets = _obj(ask("plugin", "marketplace", "list")).get("marketplaces")
-        plugin = any(isinstance(p, dict) and p.get("pluginId") == PLUGIN for p in plugins) \
-            if isinstance(plugins, list) else PLUGIN in text
-        market = any(isinstance(m, dict) and m.get("name") == "hermes-agenda" for m in markets) \
-            if isinstance(markets, list) else "hermes-agenda" in text
-        return plugin, market
+        listed = shutil.which("codex")
+        plugins = _obj(ask("plugin", "list")).get("installed") if listed else None
+        markets = _obj(ask("plugin", "marketplace", "list")).get("marketplaces") if listed else None
+        ids = [p.get("pluginId") for p in plugins if isinstance(p, dict)] if isinstance(plugins, list) \
+            else ([PLUGIN] if PLUGIN in text else [])
+        plugin = PLUGIN in ids and not self._foreign_copy()
+        others = [i for i in ids if isinstance(i, str) and i.endswith("@hermes-agenda") and i != PLUGIN]
+        if PLUGIN in ids and not plugin:
+            others.append(f"{PLUGIN}, which isn't this plugin")
+        if isinstance(markets, list):
+            m = next((m for m in markets if isinstance(m, dict) and m.get("name") == "hermes-agenda"), None)
+            root = m.get("root") if m else None
+            if m and isinstance(root, str) and os.path.isdir(root) and not Path(root, "core", "agenda.py").is_file():
+                others.append(f"the hermes-agenda marketplace at {root}, which isn't this plugin's")
+            market = m is not None
+        else:
+            market = "hermes-agenda" in text
+        return plugin, market and not others, others
 
     def _unplug(self):
-        plugin, market = self._installs()
+        plugin, market, _ = self._installs()
         if not (plugin or market):
             return
         if not shutil.which("codex"):
@@ -1128,7 +1147,12 @@ class Codex(Agent):
             _must("codex plugin marketplace remove", "codex", "plugin", "marketplace", "remove", "hermes-agenda")
 
     def has(self):
-        return _has(self._parts()) or any(self._installs())
+        plugin, market, _ = self._installs()
+        return _has(self._parts()) or plugin or market
+
+    def theirs(self):
+        others = self._installs()[2] if shutil.which("codex") else []
+        return f"left as is: {', '.join(others)}" if others else ""
 
     def strays(self):
         return _stray_hooks(self.hooks())
@@ -1198,18 +1222,39 @@ class Copilot(Agent):
             return True
         return any((d / "core" / "agenda.py").is_file() for d in copies.iterdir())  # not another plugin of that name
 
-    def market(self):
-        """Where the hermes-agenda marketplace comes from: a local folder, "other", or None."""
+    def _source(self):
+        """The hermes-agenda marketplace's source as Copilot prints it ("Local: /path", "GitHub:
+        owner/repo"), or None."""
         data = self._json("plugin", "marketplace", "list")
         if data is not None:
-            src = next((str(m.get("source", "")) for m in data if isinstance(m, dict) and m.get("name") == "hermes-agenda"), None)
-        else:
-            ok, out = _run("copilot", "plugin", "marketplace", "list", timeout=60)  # "  • hermes-agenda (Local: /path)"
-            m = re.search(r"^\s*\S\s+hermes-agenda \((.+?)\)\s*$", out, re.M) if ok else None
-            src = m[1] if m else None
-        if src is None:
+            return next((str(m.get("source", "")) for m in data if isinstance(m, dict) and m.get("name") == "hermes-agenda"), None)
+        ok, out = _run("copilot", "plugin", "marketplace", "list", timeout=60)  # "  • hermes-agenda (Local: /path)"
+        m = re.search(r"^\s*\S\s+hermes-agenda \((.+?)\)\s*$", out, re.M) if ok else None
+        return m[1] if m else None
+
+    def market(self, src=None):
+        """Where the hermes-agenda marketplace comes from: a local folder, "other", or None."""
+        src = self._source() if src is None else src
+        if not src:
             return None
         return (_local(src[7:].strip()) or "other") if src.startswith("Local: ") else "other"
+
+    def foreign(self, src=None):
+        """Why the hermes-agenda marketplace or the agenda plugin from it isn't this plugin, or "": its
+        folder or Copilot's copy holds no agenda core, or it comes from a repo that isn't hermes-agenda."""
+        src = self._source() if src is None else src
+        copy = _home() / ".copilot" / "installed-plugins" / "hermes-agenda" / "agenda"
+        if copy.is_dir() and not (copy / "core" / "agenda.py").is_file():
+            return f"the agenda plugin Copilot keeps in {_short(copy)} isn't this one"
+        if not src:
+            return ""
+        place = self.market(src)
+        if place not in (None, "other") and os.path.isdir(place) and not Path(place, "core", "agenda.py").is_file():
+            return f"the hermes-agenda marketplace in {place} isn't this plugin's"
+        repo = src.split(":", 1)[1].strip() if src.startswith(("GitHub:", "Git:", "URL:")) else None
+        if repo and not _REPO.search(repo):
+            return f"the hermes-agenda marketplace comes from {repo}, which isn't this plugin's repo"
+        return ""
 
     def _here(self, market):
         return market not in (None, "other") and os.path.realpath(market) == str(ROOT)
@@ -1248,8 +1293,10 @@ class Copilot(Agent):
     def check(self):
         if not self.found():
             return "off", "`copilot` isn't on PATH"
-        plugins = self._plugins()
-        market, plugin, direct = self.market(), self.plugin(plugins), self.direct(plugins)
+        plugins, src = self._plugins(), self._source()
+        market, plugin, direct = self.market(src), self.plugin(plugins), self.direct(plugins)
+        if self.foreign(src) and not direct:
+            return "off", self.foreign(src)
         if self._stale(market):
             return "problem", f"points at {market}, which is gone: run setup again"
         if direct and plugin == "enabled":
@@ -1263,14 +1310,21 @@ class Copilot(Agent):
     def has(self):
         if not self.found():
             return False
-        plugins = self._plugins()
-        return self.market() is not None or self.direct(plugins, on=False) or self.plugin(plugins) is not None
+        plugins, src = self._plugins(), self._source()
+        if self.direct(plugins, on=False):
+            return True
+        return (self.market(src) is not None or self.plugin(plugins) is not None) and not self.foreign(src)
+
+    def theirs(self):
+        return f"left as is: {self.foreign()}" if self.found() and self.foreign() else ""
 
     def remove(self):
         """Every install of agenda: from this clone, another one, or GitHub, and a direct install."""
-        plugins = self._plugins()
-        market, direct = self.market(), self.direct(plugins, on=False)
-        if self._stale(market):
+        plugins, src = self._plugins(), self._source()
+        market, direct = self.market(src), self.direct(plugins, on=False)
+        if self.foreign(src):
+            pass  # someone else's marketplace and plugin by those names
+        elif self._stale(market):
             self._forget()
         elif market is not None or self.plugin(plugins):
             if self.plugin(plugins):

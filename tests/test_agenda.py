@@ -1119,7 +1119,8 @@ if args[:1] == ["plugin"] and name == "codex":
     if args[1:2] == ["list"]:
         print(json.dumps({"installed": [{"pluginId": "agenda@hermes-agenda", "enabled": "enabled = true" in t}] if plugin.search(t) else [], "available": []}))
     elif args[1:3] == ["marketplace", "list"]:
-        print(json.dumps({"marketplaces": [{"name": "hermes-agenda"}] if market.search(t) else []}))
+        root = {"root": os.environ["FAKE_CODEX_MARKET_ROOT"]} if os.environ.get("FAKE_CODEX_MARKET_ROOT") else {}
+        print(json.dumps({"marketplaces": [{"name": "hermes-agenda", **root}] if market.search(t) else []}))
     elif args[1] == "remove":
         if not plugin.search(t):
             sys.exit("Error: plugin not installed")
@@ -1604,6 +1605,25 @@ class SetupSafety(SetupCase):
         self.assertEqual(self.calls().count("codex plugin marketplace remove hermes-agenda"), 1)
         self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "codex").stdout)
 
+    def test_uninstall_leaves_codex_plugins_that_only_share_the_name(self):
+        theirs = '[marketplaces.hermes-agenda]\nsource = "someone/calendar"\n\n[plugins."agenda@hermes-agenda"]\nenabled = true\n'
+        cache = self.home / ".codex/plugins/cache/hermes-agenda/agenda/2.0.0"
+        cache.mkdir(parents=True)  # Codex's copy of it, with no agenda core
+        self.write(".codex/config.toml", theirs)
+        self.assertRegex(self.agenda("doctor", "--agent", "codex").stdout, r"codex\s+off")
+        r = self.agenda("uninstall", "--yes", "--agent", "codex")
+        self.assertIn("nothing to remove", r.stdout)
+        self.assertIn("left as is: agenda@hermes-agenda, which isn't this plugin", r.stdout)
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), theirs)
+        shutil.rmtree(self.home / ".codex/plugins")
+        root = self.home / "their-market"
+        root.mkdir()  # a marketplace of that name whose folder isn't this repo
+        self.write(".codex/config.toml", '[marketplaces.hermes-agenda]\nsource = "someone/calendar"\n')
+        r = self.agenda("uninstall", "--yes", "--agent", "codex", FAKE_CODEX_MARKET_ROOT=str(root))
+        self.assertIn("nothing to remove", r.stdout)
+        self.assertIn(f"the hermes-agenda marketplace at {root}, which isn't this plugin's", r.stdout)
+        self.assertNotIn("codex plugin", self.calls())
+
     def test_what_counts_as_a_leftover_of_ours(self):
         inst = self.inst()
         with mock.patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home / "state")}):
@@ -1898,8 +1918,14 @@ class SetupSafety(SetupCase):
             r = self.agenda("uninstall", "--yes", "--agent", "claude")
             self.assertIn("nothing to remove", r.stdout)
             self.assertIn("isn't this plugin, so it stays", r.stdout)
+            self.assertNotIn("claude plugin marketplace remove", r.stdout)  # it would take theirs too
             self.assertEqual(self.read(".claude/plugins/installed_plugins.json"), theirs)
             self.assertEqual(self.read(".claude/plugins/known_marketplaces.json"), market)
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {
+            "agenda@hermes-agenda": [{"scope": "local", "projectPath": gone}], "calendar@hermes-agenda": [{"scope": "user"}]}})
+        r = self.agenda("uninstall", "--yes", "--agent", "claude")
+        self.assertIn(f"still listed for {gone}, which is gone: harmless", r.stdout)
+        self.assertNotIn("`claude plugin marketplace remove", r.stdout)
 
     def test_codex_config_in_other_valid_toml_forms(self):
         self.write(".codex/config.toml", f"[mcp_servers.\"agenda\"] # mine\ncommand = '{BIN}'\nargs = ['mcp']\n")
@@ -2244,6 +2270,27 @@ class SetupPluginManagers(SetupCase):
         self.agenda("uninstall", "--yes", "--agent", "copilot")
         self.assertNotIn("plugin uninstall agenda\n", self.calls())  # theirs stays
         self.assertIn("• agenda (", self.cli("copilot", "plugin", "list"))
+
+    def test_copilot_marketplace_that_only_shares_the_name(self):
+        self.fake("copilot")
+        self.cli("copilot", "plugin", "marketplace", "add", "someone/calendar")  # named hermes-agenda, not this repo
+        self.cli("copilot", "plugin", "install", "agenda@hermes-agenda")
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+off\s+\(the hermes-agenda marketplace comes from someone/calendar")
+        r = self.agenda("uninstall", "--yes", "--agent", "copilot")
+        self.assertIn("nothing to remove", r.stdout)
+        self.assertIn("left as is", r.stdout)
+        self.assertIn("agenda@hermes-agenda", self.cli("copilot", "plugin", "list"))
+        self.assertIn("GitHub: someone/calendar", self.cli("copilot", "plugin", "marketplace", "list"))
+        # from a repo that is this plugin's, but Copilot's copy of it holds something else
+        self.cli("copilot", "plugin", "marketplace", "remove", "hermes-agenda", "--force")
+        self.cli("copilot", "plugin", "marketplace", "add", "zzzubair/hermes-agenda")
+        self.cli("copilot", "plugin", "install", "agenda@hermes-agenda")
+        (self.home / ".copilot/installed-plugins/hermes-agenda/agenda").mkdir(parents=True)
+        self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "copilot").stdout)
+        (self.home / ".copilot/installed-plugins/hermes-agenda/agenda/core").mkdir()
+        (self.home / ".copilot/installed-plugins/hermes-agenda/agenda/core/agenda.py").write_text("")
+        self.assertRegex(self.agenda("uninstall", "--yes", "--agent", "copilot").stdout, r"copilot\s+removed")
+        self.assertNotIn("• hermes-agenda (", self.cli("copilot", "plugin", "marketplace", "list"))
 
     def test_copilot_without_json_output(self):
         self.fake("copilot")
