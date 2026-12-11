@@ -1401,7 +1401,7 @@ class Antigravity(Agent):
         return bool(shutil.which("agy"))
 
     def plan(self):
-        return [f"`agy plugin install {_short(ROOT)}` (copies the plugin: run setup again after updating)"]
+        return [f"`agy plugin install {_short(ROOT)}` (copies the plugin: `agenda update` refreshes it)"]
 
     def listed(self):
         """The plugin Antigravity has under the name `agenda`, as (state, ours), or None when there's
