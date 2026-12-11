@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin" / "agenda"
 HOSTS = ("claude", "codex", "gemini", "cursor")  # the agents setup writes a hook for
 PLUGIN = "agenda@hermes-agenda"
+# a package source that is this plugin's repo (anyone's fork included), as any CLI writes it:
+# github:you/hermes-agenda, git:github.com/you/hermes-agenda, https://…/hermes-agenda.git, git@host:you/hermes-agenda#ref
+_REPO = re.compile(r"(?:^|[:/])[\w.-]+/hermes-agenda(?:\.git)?/?(?:[#@][^/\s]*)?$", re.I)
 FOREIGN = "an `agenda` server that isn't this one"
 
 
@@ -596,33 +599,41 @@ class Claude(Agent):
 
     def plugin(self):
         """Installed as a plugin at user level and not switched off."""
-        try:
-            entries = _obj(_read(self.dir() / "plugins" / "installed_plugins.json").get("plugins")).get(PLUGIN)
-        except SetupError:
+        if not any(scope == "user" for scope, _ in self._installs()):
             return False
         try:
             enabled = _obj(_read(self.settings()).get("enabledPlugins")).get(PLUGIN)
         except SetupError:
             enabled = None  # settings we can't read don't switch a plugin off
-        user = isinstance(entries, list) and any(isinstance(e, dict) and e.get("scope", "user") == "user" for e in entries)
-        return user and enabled is not False
+        return enabled is not False
 
-    def _installs(self):
-        """Scopes this plugin is installed at by Claude Code's plugin manager, on or off. An entry whose
-        copy is there and isn't agenda is someone else's plugin of that name."""
+    def _entries(self):
+        """Installs by Claude Code's plugin manager from the hermes-agenda marketplace, as (id, scope,
+        project folder or None, is this plugin), on or off. An agenda entry whose copy is there and
+        isn't agenda is someone else's plugin of that name."""
         try:
-            entries = _obj(_read(self.dir() / "plugins" / "installed_plugins.json").get("plugins")).get(PLUGIN)
+            plugins = _obj(_read(self.dir() / "plugins" / "installed_plugins.json").get("plugins"))
         except SetupError:
             return []
-        scopes = []
-        for e in entries if isinstance(entries, list) else []:
-            if not isinstance(e, dict):
+        found = []
+        for pid, entries in plugins.items():
+            if not pid.endswith("@hermes-agenda") or not isinstance(entries, list):
                 continue
-            copy = e.get("installPath")
-            if isinstance(copy, str) and os.path.isdir(copy) and not Path(copy, "core", "agenda.py").is_file():
-                continue
-            scopes.append(str(e.get("scope", "user")))
-        return scopes
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                copy, project = e.get("installPath"), e.get("projectPath")
+                ours = pid == PLUGIN and not (isinstance(copy, str) and os.path.isdir(copy)
+                                              and not Path(copy, "core", "agenda.py").is_file())
+                found.append((pid, str(e.get("scope", "user")), project if isinstance(project, str) else None, ours))
+        return found
+
+    def _installs(self):
+        """(scope, project folder or None) of each install of this plugin."""
+        return [(scope, project) for _, scope, project, ours in self._entries() if ours]
+
+    def _reachable(self, scope, project):
+        return scope == "user" or bool(project and os.path.isdir(project))
 
     def _market(self):
         try:
@@ -631,13 +642,19 @@ class Claude(Agent):
             return False
 
     def _unplug(self):
-        if not ("user" in self._installs() or self._market()):
+        """Uninstall the plugin at every scope, a project's from its own folder (removing the marketplace
+        instead would leave each project's settings naming it), then the marketplace, once nothing else
+        is installed from it: removing it uninstalls whatever is."""
+        todo = [i for i in self._installs() if self._reachable(*i)]
+        if not (todo or self._market()):
             return
         if not shutil.which("claude"):
             raise SetupError(f"the `claude` CLI isn't on PATH, so remove the plugin with `claude plugin uninstall {PLUGIN}`")
-        if "user" in self._installs():
-            _must("claude plugin uninstall", "claude", "plugin", "uninstall", PLUGIN, "-s", "user")
-        if self._market():
+        for scope, project in todo:
+            ok, out = _run("claude", "plugin", "uninstall", PLUGIN, "-s", scope, cwd=project if scope != "user" else None)
+            if not ok:
+                raise SetupError(f"`claude plugin uninstall -s {scope}` failed: {out.strip()[-300:]}")
+        if self._market() and not self._entries():
             _must("claude plugin marketplace remove", "claude", "plugin", "marketplace", "remove", "hermes-agenda")
 
     def _servers(self):
@@ -690,12 +707,21 @@ class Claude(Agent):
         return "problem", "both the plugin and setup's hook or server: two copies; run `agenda uninstall --agent claude`"
 
     def has(self):
-        return _has(self._parts()) or "user" in self._installs() or self._market()
+        if _has(self._parts()) or any(self._reachable(*i) for i in self._installs()):
+            return True
+        # the marketplace alone: removable once nothing else is installed from it
+        return self._market() and all(ours and self._reachable(scope, project) for _, scope, project, ours in self._entries())
 
     def theirs(self):
-        rest = sorted(set(self._installs()) - {"user"})
-        return (f"the agenda plugin is also installed for single projects ({', '.join(rest)} scope): "
-                f"remove it in each with `claude plugin uninstall {PLUGIN} -s <scope>`") if rest else ""
+        lost = [p for s, p in self._installs() if not self._reachable(s, p)]
+        other = sorted({pid for pid, *_, ours in self._entries() if not ours})
+        notes = []
+        if lost:
+            notes.append(f"the agenda plugin is still listed for {', '.join(p or '(unknown)' for p in lost)}, which is gone: "
+                         f"`claude plugin marketplace remove hermes-agenda` clears it")
+        if other:
+            notes.append(f"the hermes-agenda marketplace also holds {', '.join(other)}, which isn't this plugin, so it stays")
+        return "; ".join(notes)
 
     def strays(self):
         return _stray_hooks(self.settings())
@@ -1161,9 +1187,11 @@ class Copilot(Agent):
         on = (self._plugins() if plugins is None else plugins).get("hermes-agenda")
         return None if on is None else ("enabled" if on else "disabled")
 
-    def direct(self, plugins=None):
-        """Whether agenda is installed and on without any marketplace: a copy Copilot made itself."""
-        if not (self._plugins() if plugins is None else plugins).get(""):
+    def direct(self, plugins=None, on=True):
+        """Whether agenda is installed (and on, unless on=False) without any marketplace: a copy
+        Copilot made itself."""
+        plugins = self._plugins() if plugins is None else plugins
+        if "" not in plugins or (on and not plugins[""]):
             return False
         copies = _home() / ".copilot" / "installed-plugins" / "_direct"
         if not copies.is_dir():
@@ -1236,12 +1264,12 @@ class Copilot(Agent):
         if not self.found():
             return False
         plugins = self._plugins()
-        return self.market() is not None or self.direct(plugins) or self.plugin(plugins) is not None
+        return self.market() is not None or self.direct(plugins, on=False) or self.plugin(plugins) is not None
 
     def remove(self):
         """Every install of agenda: from this clone, another one, or GitHub, and a direct install."""
         plugins = self._plugins()
-        market, direct = self.market(), self.direct(plugins)
+        market, direct = self.market(), self.direct(plugins, on=False)
         if self._stale(market):
             self._forget()
         elif market is not None or self.plugin(plugins):
@@ -1294,7 +1322,7 @@ class OpenCode(Agent):
 
     def _other(self, entry):
         s = self._spec(entry)
-        return _local(s) is None and "hermes-agenda" in s
+        return _local(s) is None and bool(_REPO.search(s.strip()))
 
     def _lists(self, data):
         for k in self.KEYS:
@@ -1417,7 +1445,7 @@ class Pi(Agent):
                 mine.append(folder)
             elif local and _was_ours(folder):
                 gone.append(folder)
-            elif "hermes-agenda" in src or (folder and Path(folder, "adapters", "pi", "agenda.ts").exists()):
+            elif (not local and _REPO.search(src)) or (local and folder and Path(folder, "adapters", "pi", "agenda.ts").exists()):
                 other.append(src if not local else folder)
         return mine, gone, other
 
