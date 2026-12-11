@@ -1,6 +1,6 @@
 {
   "name": "agenda",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "The agent's own todo list, shared across agents. Package manifest for the Pi and OpenCode adapters; the logic is the Python core in core/.",
   "license": "MIT",

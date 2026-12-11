@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agenda",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "The agent's own todo list, shared across agents: one agenda tool to add, tick, drop, snooze, edit and search, and the items due soon shown each turn.",
   "author": { "name": "Zubair Shaik" },
   "homepage": "https://github.com/zzzubair/hermes-agenda",

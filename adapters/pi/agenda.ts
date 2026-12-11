@@ -17,7 +17,9 @@ function run(args: string[], cwd?: string): Promise<string> {
 }
 
 export default function (pi: any) {
-  const schema = JSON.parse(execFileSync(BIN, ["schema"], { encoding: "utf8" }));
+  // The description names the project Pi was started in, so it's asked the same way run() is.
+  const env = { ...process.env, AGENDA_PROJECT: process.cwd() };
+  const schema = JSON.parse(execFileSync(BIN, ["schema"], { encoding: "utf8", env }));
 
   pi.registerTool({
     name: "agenda",

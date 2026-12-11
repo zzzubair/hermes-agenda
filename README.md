@@ -31,7 +31,47 @@ If you also use agenda from other agents, run version 1.1 or later in Hermes and
 
 ## Other agents
 
-One core (`core/agenda.py`, Python 3.10+, no dependencies) and a thin adapter per agent. Every agent gets the same `agenda` tool, and on one machine they all share one store, so an item added in Claude Code shows up in Hermes. Each agent installs it through its own plugin manager.
+One core (`core/agenda.py`, Python 3.10+, no dependencies) and a thin adapter per agent. Every agent gets the same `agenda` tool, and on one machine they all share one store, so an item added in Claude Code shows up in Hermes.
+
+### Every agent at once
+
+```bash
+git clone https://github.com/zzzubair/hermes-agenda ~/.local/share/agenda
+~/.local/share/agenda/bin/agenda setup
+```
+
+`setup` finds the coding agents on the machine, shows what it will change, and asks first (`--yes` skips the question, `--dry-run` only shows it, `--agent claude,codex` picks agents). Each agent is wired its own way, at user level, so it covers every project:
+
+| Agent | What setup does | Due list shown |
+|---|---|---|
+| Claude Code | `UserPromptSubmit` hook in `~/.claude/settings.json`, `claude mcp add -s user agenda` | every turn |
+| Codex | `UserPromptSubmit` hook in `~/.codex/hooks.json`, `codex mcp add agenda` | every turn, once you trust the hook |
+| GitHub Copilot CLI | `copilot plugin marketplace add <clone>`, `copilot plugin install` (loaded live) | every turn, in trusted folders |
+| OpenCode | adds the clone to the plugin list in `~/.config/opencode/opencode.json` | every turn |
+| Pi | `pi install <clone>` | every turn |
+| Antigravity | `agy plugin install <clone>` (a copy: run setup again after updating) | every turn |
+| Gemini CLI | `agenda` server and a `BeforeAgent` hook in `~/.gemini/settings.json` | every turn |
+| Cursor | `~/.cursor/mcp.json` and a `sessionStart` hook in `~/.cursor/hooks.json` | session start |
+| Windsurf, Kiro, Amp | the `agenda` server in their MCP config | tool only |
+
+It only adds its own entries, and everything else in those files stays as it was:
+
+- Each file is backed up to `~/.local/state/agenda/backups/` before its first change, keeps its permissions, and is written through a link if your dotfiles manager linked it.
+- A file setup can't safely edit is left alone with a note: one that isn't plain JSON (comments, say), one that is read-only, or one whose `hooks` isn't shaped as expected. Nothing is half done: every file for an agent is checked before any is written.
+- An MCP server already called `agenda` that isn't this one (another tool's, or another program named `agenda`) is never replaced or removed.
+- A hook counts as setup's only when it is exactly what setup writes: `<clone>/bin/agenda hook <agent>` and nothing else on the line. A plugin's own agenda hook, or a longer command of yours that happens to call agenda, is never changed or removed.
+- Setup leaves an agent that already has agenda from its plugin manager as it is. The exception is Codex, whose plugins can't carry hooks, so setup adds just the hook.
+- When setup repairs a server entry (a moved clone, a Codex server switched off with `enabled = false`), what else you set on it stays, such as an `env` or a timeout.
+- Running setup again changes nothing that is already right.
+- Setup notes the clones it has wired in `~/.local/state/agenda/clones`, which is how a moved clone's old entries are known to be its own. Without that note, an entry pointing at a missing folder is left alone and `doctor` points it out for you to remove.
+
+Codex asks you to trust a new hook the next time it starts; until you do, `codex exec` skips it.
+
+`agenda doctor` shows which agents are wired and catches problems (a moved clone, two copies of the tool, a hook that isn't as setup writes it); whatever it reports, running setup again repairs. `agenda uninstall` takes agenda out of every agent, however it got there: what setup wired, and installs from a plugin manager too (Claude Code, Codex and Copilot plugins with their `hermes-agenda` marketplace, OpenCode and Pi packages from GitHub, Antigravity's copy). Someone else's plugin or server that is merely called `agenda` stays, and so does Hermes (`hermes plugins remove agenda`). It says so when a step fails; your items stay. After `git pull`, everything but Antigravity picks up the new code; if you move the clone, run setup again from the new place and the old entries are replaced. Hermes isn't wired by setup: install it there as above.
+
+Gemini CLI, Cursor, Windsurf, Kiro and Amp are wired from their documented config formats but haven't been tested live.
+
+### One agent through its plugin manager
 
 | Agent | Install | Due list shown |
 |---|---|---|
@@ -47,13 +87,13 @@ One core (`core/agenda.py`, Python 3.10+, no dependencies) and a thin adapter pe
 
 ### Projects
 
-Coding agents keep a list per project, so a session only carries the items for the code it's working on. The project is the git repo of the agent's working directory, keyed by its remote, so every clone and worktree of a repo shares one list (a repo with no remote is keyed by its folder, and a folder outside git is its own project). In a project, the per-turn list and `agenda list` show only that project's items, and new items go to it. Ids work everywhere, so `done <id>` closes an item from any list.
+Coding agents keep a list per project, so a session only carries the items for the code it's working on. The project is the git repo of the agent's working directory, keyed by its remote, so every clone and worktree of a repo shares one list (a repo with no remote is keyed by its folder, and a folder outside git is its own project). When a repo gets a remote later, the items filed under its folder come along. In a project, the per-turn list and `agenda list` show only that project's items, and new items go to it. Ids work everywhere, so `done <id>` closes an item from any list.
 
-Hermes has no project: it sees personal items (those tied to no project) and one line counting what's due in each project, such as `Also due in projects: widget 2, clashlens 1`. Ask it for a project by name ("add this to the clashlens list") and it passes `project`. A project named this way before any coding agent worked in it joins the repo of that name later.
+Hermes has no project: it sees personal items (those tied to no project) and one line counting what's due in each project, such as `Also due in projects: widget 2, clashlens 1`. Ask it for a project by name ("add this to the clashlens list") and it passes `project`. A project named this way before any coding agent worked in it joins the repo of that name later. When two projects share a name, or one is called `personal` or `all`, the counts show their keys (such as `github.com/you/widget`) and `project` takes those.
 
 Every agent can pass `project` to pick another list: a path, a project name, `personal`, or `all` to list everything. `search` looks through every project unless given one.
 
-How each agent tells agenda where it is: Claude Code, Copilot, Antigravity, Cursor and Pi hooks send their working directory; OpenCode passes it to the tool's server as `AGENDA_PROJECT`; MCP clients that support roots send their workspace. Codex starts the tool's server inside the plugin folder and sends no roots, so there the tool description asks the model to pass its working directory on each call. From a shell, `bin/agenda list` uses the current directory.
+How each agent tells agenda where it is: Claude Code, Copilot, Antigravity, Cursor and Pi hooks send their working directory; OpenCode passes it to the tool's server as `AGENDA_PROJECT`; MCP clients that support roots send their workspace; otherwise the folder the tool's server was started in counts. When none of that says anything (Codex starts a plugin's server inside the plugin folder and sends no roots; some clients start servers in your home folder), the tool description asks the model to pass its working directory as `project`, and `list` or `add` without it returns an error instead of quietly using the personal list. From a shell, `bin/agenda list` uses the current directory.
 
 "Every turn" means a hook adds the due list before the model answers. It is small (about 50 tokens for one item, capped at `max_tokens`, 300 by default). Agents that keep it in the transcript get it again only when the list changes or an hour has passed, plus one line when everything they were shown is closed or snoozed. Where there is no per-turn hook, the tool description and the bundled `agenda` skill ask the model to run `agenda list` at the start of a session; Kiro loads the skill only when it judges the task relevant.
 

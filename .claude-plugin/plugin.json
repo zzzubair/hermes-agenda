@@ -1,6 +1,6 @@
 {
   "name": "agenda",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "The agent's own todo list, shared with Hermes: due items show up each turn, one agenda tool to add, tick, drop, snooze, edit and search.",
   "author": { "name": "Zubair Shaik" },
   "repository": "https://github.com/zzzubair/hermes-agenda",

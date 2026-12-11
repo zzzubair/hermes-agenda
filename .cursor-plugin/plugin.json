@@ -1,6 +1,6 @@
 {
   "name": "agenda",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "The agent's own todo list, shared across agents: one agenda tool, and the items due soon shown when a chat starts.",
   "author": { "name": "Zubair Shaik" },
   "repository": "https://github.com/zzzubair/hermes-agenda",
