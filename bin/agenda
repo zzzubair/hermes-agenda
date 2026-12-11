@@ -6,7 +6,7 @@
   agenda doctor [--agent a,b]     show which agents are wired and whether each still works
   agenda uninstall [--agent a,b] [--yes]
                                   take agenda out of them again (items stay in the store)
-  agenda update                   pull this clone and rewire the agents setup wired
+  agenda update                   pull this clone, refresh Antigravity's copy, check the agents
   agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
   agenda hook claude|codex|agy|copilot|cursor|gemini
                                   per-turn hook: reads the hook JSON on stdin, prints that agent's reply

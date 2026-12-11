@@ -17,6 +17,10 @@ set -eu
 main() {
     repo=${AGENDA_REPO:-https://github.com/zzzubair/hermes-agenda}
     dest=${AGENDA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/agenda}
+    case $dest in
+        /*) ;;
+        *) dest=$(pwd -P)/$dest ;;  # the link in ~/.local/bin needs the whole path
+    esac
     bindir=$HOME/.local/bin
 
     command -v git >/dev/null 2>&1 || die "git isn't installed"
@@ -33,7 +37,7 @@ main() {
             die "$dest is already there and isn't a clone of agenda; move it, or set AGENDA_HOME to another folder"
         fi
         say "agenda install: updating the clone in $dest"
-        git -C "$dest" pull --ff-only --quiet \
+        git -C "$dest" -c merge.autostash=false -c rebase.autostash=false -c pull.rebase=false pull --ff-only --quiet \
             || die "couldn't update $dest (see git's message above); nothing else was changed"
     else
         say "agenda install: cloning $repo into $dest"

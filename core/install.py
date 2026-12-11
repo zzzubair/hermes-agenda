@@ -1640,8 +1640,8 @@ def doctor(agents=None):
 
 
 def update():
-    """Pull this clone, then let the new code wire itself into the agents setup wired here (Antigravity
-    keeps a copy, and a new version may wire an agent differently)."""
+    """Pull this clone and refresh Antigravity's copy of it, then check every agent setup wired with the
+    new code. Nothing is rewired here: whatever doctor reports, `agenda setup` repairs, and it asks first."""
     print(f"agenda update: {_short(ROOT)}")
     if _managed():
         print("  this copy belongs to a plugin manager: update it where it came from")
@@ -1651,14 +1651,17 @@ def update():
         print("  this copy isn't a git clone, so there's nothing to pull: update it the way it was installed")
         return 1
 
-    def has(a):
+    def state(a):
         try:
-            return a.found() and a.has()
+            return a.check()[0] if a.found() else "off"
         except Exception:
-            return False
-    wired = [a.id for a in AGENTS if has(a)]
+            return "off"
+    states = {a.id: state(a) for a in AGENTS}
+    wired = [i for i, st in states.items() if st != "off"]
     old = _run("git", "-C", str(ROOT), "rev-parse", "HEAD")[1].strip()
-    ok, out = _run("git", "-C", str(ROOT), "pull", "--ff-only", "--quiet", timeout=300)
+    # never stash and re-apply local edits: a fast-forward that would touch them stops instead
+    ok, out = _run("git", "-C", str(ROOT), "-c", "merge.autostash=false", "-c", "rebase.autostash=false",
+                   "-c", "pull.rebase=false", "pull", "--ff-only", "--quiet", timeout=300)
     if not ok:
         print("  git pull failed, so nothing was changed:")
         print("".join(f"    {l}\n" for l in out.strip().splitlines()[-8:]), end="")
@@ -1673,17 +1676,27 @@ def update():
             print(f"    {line[:100]}")
         if len(log) > 10:
             print("    ...")
+    failed = 0
+    if states.get("antigravity") == "wired":  # it runs a copy, which only a reinstall refreshes
+        try:
+            _must("agy plugin install", "agy", "plugin", "install", str(ROOT))
+            print("  antigravity  copy refreshed")
+        except SetupError as e:
+            failed = 1
+            print(f"  antigravity  failed to refresh its copy: {e}")
     if shutil.which("hermes"):
         print("  hermes keeps its own copy: `hermes plugins update agenda`")
     if not wired:
-        print("  no agents here were wired by setup: `agenda setup` wires them")
-        return 0
+        print("  no agents here have agenda from setup: `agenda setup` wires them")
+        return failed
     print()
-    sys.stdout.flush()  # the new code, not this one, does the wiring
-    r = subprocess.run([sys.executable, str(BIN), "setup", "--yes", "--agent", ",".join(wired)])
-    if r.returncode == 0 and new != old:
+    sys.stdout.flush()  # the new code does the checking
+    r = subprocess.run([sys.executable, str(BIN), "doctor", "--agent", ",".join(wired)])
+    if r.returncode:
+        print("`agenda setup` repairs what doctor reports (it shows what it will change and asks first)")
+    if new != old:
         print("restart running agents to load the new version")
-    return r.returncode
+    return failed
 
 
 def uninstall(agents=None, yes=False):

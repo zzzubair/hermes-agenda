@@ -2247,21 +2247,24 @@ class InstallAndUpdate(SetupCase):
         self.assertIn("needs Python 3.10 or later; python3 here is Python 3.8.10", r.stderr)
         self.assertFalse(self.dest.exists())
 
-    def test_update_pulls_and_rewires(self):
+    def test_update_pulls_and_refreshes(self):
         self.fake("agy")
         self.git("clone", "-q", str(self.src), str(self.dest), cwd=self.home)
         bin = self.dest / "bin/agenda"
         r = self.agenda("update", bin=bin)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("no agents here were wired by setup", r.stdout)
+        self.assertIn("no agents here have agenda from setup", r.stdout)
         self.agenda("setup", "--yes", "--agent", "claude,antigravity", bin=bin)
         log = self.calls()
         r = self.agenda("update", bin=bin)
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("already up to date", r.stdout)
-        self.assertRegex(r.stdout, r"claude\s+done")
-        self.assertRegex(r.stdout, r"antigravity\s+done")
-        self.assertEqual(self.calls()[len(log):].count("agy plugin install"), 1)  # its copy is refreshed
+        self.assertIn("antigravity  copy refreshed", r.stdout)
+        self.assertRegex(r.stdout, r"claude\s+wired")  # checked by doctor, not rewired
+        self.assertRegex(r.stdout, r"antigravity\s+wired")
+        self.assertNotIn("agenda setup:", r.stdout)
+        self.assertEqual([c for c in self.calls()[len(log):].splitlines() if " list" not in c],
+                         [f"agy plugin install {self.dest}"])  # only its copy is refreshed
         self.assertNotIn("restart", r.stdout)
         self.commit("Fix the thing")
         self.commit("Add another thing")
@@ -2282,6 +2285,47 @@ class InstallAndUpdate(SetupCase):
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.dest), head)
         self.assertEqual([c for c in self.calls()[len(log):].splitlines() if " list" not in c], [])  # only asked, changed nothing
         self.assertNotIn("agenda setup", r.stdout)
+
+    def test_update_changes_no_config(self):
+        self.git("clone", "-q", str(self.src), str(self.dest), cwd=self.home)
+        bin = self.dest / "bin/agenda"
+        self.agenda("setup", "--yes", "--agent", "codex", bin=bin)
+        config = self.home / ".codex/config.toml"
+        config.write_text(config.read_text() + "enabled = false\n")  # switched off on purpose
+        self.write(".gemini/settings.json", {"mcpServers": {"agenda": {"command": str(bin), "args": ["mcp"]}}})  # tool only, by hand
+        self.agenda("update", bin=bin)  # the new code is about to be pulled
+        before = {f: (self.home / f).read_text() for f in (".codex/config.toml", ".codex/hooks.json", ".gemini/settings.json")}
+        log = self.calls()
+        self.commit("upstream")
+        r = self.agenda("update", bin=bin)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"codex\s+partial\s+\(the `agenda` server is switched off")
+        self.assertRegex(r.stdout, r"gemini\s+partial")
+        self.assertIn("`agenda setup` repairs what doctor reports (it shows what it will change and asks first)", r.stdout)
+        self.assertEqual({f: (self.home / f).read_text() for f in before}, before)
+        self.assertEqual([c for c in self.calls()[len(log):].splitlines() if " list" not in c], [])
+
+    def test_update_never_stashes_local_edits(self):
+        self.git("clone", "-q", str(self.src), str(self.dest), cwd=self.home)
+        self.git("config", "merge.autostash", "true", cwd=self.dest)
+        (self.dest / "NOTES").write_text("my own edit\n")
+        self.commit("upstream edit of the same file")
+        head = self.git("rev-parse", "HEAD", cwd=self.dest)
+        r = self.agenda("update", bin=self.dest / "bin/agenda")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("git pull failed, so nothing was changed", r.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.dest), head)
+        self.assertEqual((self.dest / "NOTES").read_text(), "my own edit\n")
+        self.assertEqual(self.git("stash", "list", cwd=self.dest), "")
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.dest), "M NOTES")
+
+    def test_install_to_a_relative_folder(self):
+        r = self.install("--dry-run", AGENDA_HOME="my agenda")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        link = self.home / ".local/bin/agenda"
+        self.assertEqual(os.readlink(link), f"{self.home}/my agenda/bin/agenda")
+        self.assertTrue(link.resolve().is_file())
+        self.assertIn(f"agenda is in {self.home}/my agenda.", r.stdout)
 
     def test_update_only_pulls_a_clone_of_its_own(self):
         plain = self.clone("plain")  # a copy, not a git clone
