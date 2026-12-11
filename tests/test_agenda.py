@@ -1886,7 +1886,7 @@ class SetupSafety(SetupCase):
         data = self.read(".claude/settings.json")
         self.write(".claude/settings.json", {**data, "enabledPlugins": {"agenda@hermes-agenda": False}})
         self.assertRegex(self.agenda("doctor", "--agent", "claude").stdout, r"claude\s+wired\s+every turn$")  # plugin switched off
-        self.write(".claude/plugins/known_marketplaces.json", {"hermes-agenda": {"source": {"source": "github"}}, "other": {}})
+        self.write(".claude/plugins/known_marketplaces.json", {"hermes-agenda": {"source": {"source": "github", "repo": "zzzubair/hermes-agenda"}}, "other": {}})
         r = self.agenda("uninstall", "--yes", "--agent", "claude")  # setup's copy, and the plugin manager's, on or off
         self.assertRegex(r.stdout, r"claude\s+removed")
         self.assertIn("claude plugin uninstall agenda@hermes-agenda -s user", self.calls())
@@ -1898,7 +1898,7 @@ class SetupSafety(SetupCase):
         # installs for single projects go too, each from its own folder; one whose folder is gone is named
         proj, gone = self.home / "proj", str(self.home / "gone")
         proj.mkdir()
-        market = {"hermes-agenda": {"source": {"source": "github"}}}
+        market = {"hermes-agenda": {"source": {"source": "github", "repo": "zzzubair/hermes-agenda"}}}
         self.write(".claude/plugins/known_marketplaces.json", market)
         self.write(".claude/plugins/installed_plugins.json", {"plugins": {"agenda@hermes-agenda": [
             {"scope": "local", "projectPath": str(proj)}, {"scope": "project", "projectPath": str(proj)},
@@ -1926,6 +1926,18 @@ class SetupSafety(SetupCase):
         r = self.agenda("uninstall", "--yes", "--agent", "claude")
         self.assertIn(f"still listed for {gone}, which is gone: harmless", r.stdout)
         self.assertNotIn("`claude plugin marketplace remove", r.stdout)
+        # a marketplace of that name with nothing installed from it: only this plugin's goes
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {}})
+        cal = self.home / "calendar-market"
+        cal.mkdir()
+        for theirs in ({"hermes-agenda": {"source": {"source": "directory", "path": str(cal)}, "installLocation": str(cal)}},
+                       {"hermes-agenda": {"source": {"source": "github", "repo": "someone/calendar"}}}):
+            self.write(".claude/plugins/known_marketplaces.json", theirs)
+            self.assertIn("nothing to remove", self.agenda("uninstall", "--yes", "--agent", "claude").stdout)
+            self.assertEqual(self.read(".claude/plugins/known_marketplaces.json"), theirs)
+        self.write(".claude/plugins/known_marketplaces.json", {"hermes-agenda": {"source": {"source": "directory", "path": str(ROOT)}}})
+        self.assertRegex(self.agenda("uninstall", "--yes", "--agent", "claude").stdout, r"claude\s+removed")
+        self.assertEqual(self.read(".claude/plugins/known_marketplaces.json"), {})
 
     def test_codex_config_in_other_valid_toml_forms(self):
         self.write(".codex/config.toml", f"[mcp_servers.\"agenda\"] # mine\ncommand = '{BIN}'\nargs = ['mcp']\n")
@@ -2281,6 +2293,10 @@ class SetupPluginManagers(SetupCase):
         self.assertIn("left as is", r.stdout)
         self.assertIn("agenda@hermes-agenda", self.cli("copilot", "plugin", "list"))
         self.assertIn("GitHub: someone/calendar", self.cli("copilot", "plugin", "marketplace", "list"))
+        self.cli("copilot", "plugin", "install", str(ROOT))  # ours, directly, beside theirs: one copy of agenda
+        self.assertRegex(self.agenda("doctor", "--agent", "copilot").stdout, r"copilot\s+wired\s+.*without a marketplace")
+        self.assertRegex(self.agenda("uninstall", "--yes", "--agent", "copilot").stdout, r"copilot\s+removed")
+        self.assertIn("agenda@hermes-agenda", self.cli("copilot", "plugin", "list"))
         # from a repo that is this plugin's, but Copilot's copy of it holds something else
         self.cli("copilot", "plugin", "marketplace", "remove", "hermes-agenda", "--force")
         self.cli("copilot", "plugin", "marketplace", "add", "zzzubair/hermes-agenda")

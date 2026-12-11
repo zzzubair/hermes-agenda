@@ -636,10 +636,21 @@ class Claude(Agent):
         return scope == "user" or bool(project and os.path.isdir(project))
 
     def _market(self):
+        """The hermes-agenda marketplace is added and holds this plugin: the folder Claude Code keeps
+        it in (or reads it from) has the agenda core, or, with neither there to check, it comes from a
+        hermes-agenda repo. Someone else's marketplace of that name stays."""
         try:
-            return "hermes-agenda" in _obj(_read(self.dir() / "plugins" / "known_marketplaces.json"))
+            m = _obj(_obj(_read(self.dir() / "plugins" / "known_marketplaces.json")).get("hermes-agenda"))
         except SetupError:
             return False
+        if not m:
+            return False
+        src = _obj(m.get("source"))
+        folders = [f for f in (m.get("installLocation"), src.get("path")) if isinstance(f, str) and os.path.isdir(f)]
+        if folders:
+            return any(Path(f, "core", "agenda.py").is_file() for f in folders)
+        repo = src.get("repo") or src.get("url")
+        return isinstance(repo, str) and bool(_REPO.search(repo.strip()))
 
     def _unplug(self):
         """Uninstall the plugin at every scope, a project's from its own folder (removing the marketplace
@@ -1299,7 +1310,7 @@ class Copilot(Agent):
             return "off", self.foreign(src)
         if self._stale(market):
             return "problem", f"points at {market}, which is gone: run setup again"
-        if direct and plugin == "enabled":
+        if direct and plugin == "enabled" and not self.foreign(src):
             return "problem", "installed twice (straight from a folder, and from a marketplace): two copies of the tool"
         if direct:
             return "wired", "without a marketplace"
