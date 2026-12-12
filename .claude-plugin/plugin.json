@@ -1,7 +1,7 @@
 {
   "name": "agenda",
-  "version": "1.2.0",
-  "description": "The agent's own todo list, shared with Hermes: due items show up each turn, one agenda tool to add, tick, drop, snooze, edit and search.",
+  "version": "1.3.0",
+  "description": "Global and per-project tasks shared across agents, with due reminders, a searchable archive and optional multi-machine access over SSH.",
   "author": { "name": "Zubair Shaik" },
   "repository": "https://github.com/zzzubair/hermes-agenda",
   "license": "MIT",

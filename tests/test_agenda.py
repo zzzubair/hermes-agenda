@@ -22,6 +22,7 @@ class Store(unittest.TestCase):
         self.dir = Path(self.tmp.name) / "agenda"
         self.env = {**os.environ, "AGENDA_DIR": str(self.dir), "HERMES_HOME": str(Path(self.tmp.name) / "hermes")}
         self.env.pop("AGENDA_PROJECT", None)
+        self.env.pop("AGENDA_SHOW_GLOBAL", None)
         self.core = load_core()
         self.core.configure(data_dir=lambda: self.dir, setting=lambda k: None)
 
@@ -691,7 +692,7 @@ class Projects(Store):
         plain.mkdir()
         self.assertEqual(self.core.project_of(plain)[:3], ("project", str(plain), "notes"))
         for none in (Path.home(), "/", Path(self.tmp.name) / "missing"):
-            self.assertEqual(self.core.project_of(none), self.core.PERSONAL)
+            self.assertEqual(self.core.project_of(none), self.core.GLOBAL)
 
     def fill(self):
         self.add("alpha task", scope=self.A)
@@ -704,14 +705,29 @@ class Projects(Store):
         self.assertTrue(out.startswith("added ["), out)
         return out[7:11]
 
-    def test_a_project_sees_only_its_own_items(self):
+    def test_global_and_project_share_one_view_by_default(self):
         self.fill()
         text, _ = self.core.due_now("s", scope=self.A)
+        self.assertIn("Alpha + global: 2 due", text)
+        for out in (text, self.core.handle({"action": "list"}, scope=self.A)):
+            self.assertIn("(Alpha) alpha task", out)
+            self.assertIn("(global) buy milk", out)
+            self.assertNotIn("beta", out)
+        self.assertNotIn("alpha later", text)
+        self.assertNotIn("milk", self.core.handle({"action": "list", "project": "alpha"}, scope=self.A))
+        for alias in ("global", "personal", "none"):
+            out = self.core.handle({"action": "list", "project": alias}, scope=self.A)
+            self.assertIn("milk", out)
+            self.assertNotIn("Alpha", out)
+
+    def test_a_project_can_show_only_its_own_items(self):
+        self.fill()
+        text, _ = self.core.due_now("s", scope=self.A, show_global=False)
         self.assertIn("alpha task", text)
         self.assertNotIn("beta", text)
         self.assertNotIn("milk", text)
         self.assertTrue(text.startswith("[agenda] Alpha: 1 due"), text)
-        out = self.core.handle({"action": "list"}, scope=self.A)
+        out = self.core.handle({"action": "list"}, scope=self.A, show_global=False)
         self.assertIn("alpha later", out)
         self.assertNotIn("milk", out)
         self.assertNotIn("personal", out)  # nothing about other lists
@@ -730,7 +746,7 @@ class Projects(Store):
         self.add("alpha task", scope=self.A)
         text, fresh = self.core.due_now("h")
         self.assertTrue(fresh)
-        self.assertTrue(text.startswith("[agenda] nothing personal due; due within 24h in projects: Alpha 1"), text)
+        self.assertTrue(text.startswith("[agenda] nothing global due; due within 24h in projects: Alpha 1"), text)
         text, fresh = self.core.due_now("h")
         self.assertFalse(fresh)
         self.assertIn("unchanged", text)
@@ -778,7 +794,8 @@ class Projects(Store):
         for host, data, get in cases:
             text = get(json.loads(self.run_bin("hook", host, stdin=json.dumps(data)).stdout))
             self.assertIn("alpha task", text, host)
-            self.assertNotIn("milk", text, host)
+            self.assertIn("(global) buy milk", text, host)
+            self.assertNotIn("beta task", text, host)
         out = self.run_bin("hook", "text", "--cwd", str(self.b)).stdout
         self.assertIn("beta task", out)
         self.assertNotIn("alpha", out)
@@ -787,10 +804,128 @@ class Projects(Store):
         self.fill()
         r = subprocess.run([sys.executable, str(BIN), "list"], cwd=self.b, capture_output=True, text=True, env=self.env)
         self.assertIn("beta task", r.stdout)
-        self.assertNotIn("milk", r.stdout)
+        self.assertIn("(global) buy milk", r.stdout)
         r = self.run_bin("call", '{"action": "list"}', env={**self.env, "AGENDA_PROJECT": str(self.a)})
         self.assertIn("alpha task", r.stdout)
         self.assertNotIn("beta", r.stdout)
+
+    def test_global_setting_follows_cli_hooks_and_mcp(self):
+        self.fill()
+        env = {**self.env, "AGENDA_PROJECT": str(self.a)}
+        self.assertIn("show_global on", self.run_bin("config", "show_global").stdout)
+        self.assertEqual(self.run_bin("config", "show_global", "off").returncode, 0)
+        self.assertIn("show_global off", self.run_bin("status", env=env).stdout)
+        for result in (self.run_bin("hook", "text", env=env).stdout,
+                       self.run_bin("list", env=env).stdout,
+                       self.rpc([self.tool(action="list")], env=env)[-1]["result"]["content"][0]["text"]):
+            self.assertIn("alpha task", result)
+            self.assertNotIn("milk", result)
+        self.assertNotIn("milk", self.run_bin("hook", "text").stdout)  # unknown folder
+        self.assertIn("milk", self.run_bin("list", "--global", env=env).stdout)
+        self.assertIn("milk", self.run_bin("list", env={**env, "AGENDA_SHOW_GLOBAL": "1"}).stdout)
+        self.assertNotEqual(self.run_bin("config", "show_global", "typo").returncode, 0)
+        self.assertEqual(self.run_bin("config", "show_global", "on").returncode, 0)
+        self.assertIn("milk", self.run_bin("hook", "text", env=env).stdout)
+
+    def test_global_switches_moves_and_quick_capture(self):
+        env = {**self.env, "AGENDA_PROJECT": str(self.a)}
+        self.assertEqual(self.run_bin("add", "groceries", "--global", env=env).returncode, 0)
+        iid = self.items()[0]["id"]
+        self.assertNotIn("project", self.items()[0])
+        self.assertIn("groceries", self.run_bin("list", "--global").stdout)
+        self.assertNotIn("groceries", self.run_bin("hook", "text", env=env).stdout)
+        self.assertEqual(self.run_bin("edit", iid, "--project", str(self.a), "--when", "+1h").returncode, 0)
+        self.assertIn("groceries", self.run_bin("hook", "text", env=env).stdout)
+        self.assertNotIn("groceries", self.run_bin("list", "--global").stdout)
+        self.assertEqual(self.run_bin("edit", iid, "--global").returncode, 0)
+        self.assertIn("groceries", self.run_bin("list", "--global").stdout)
+        self.assertNotEqual(self.run_bin("add", "bad", "--all").returncode, 0)
+        self.assertNotEqual(self.run_bin("list", "--global", "--project", "alpha").returncode, 0)
+        self.assertEqual(len(self.items()), 1)
+
+    def test_discovery_and_ambiguous_labels(self):
+        self.fill()
+        twin = self.core.Scope("project", "github.com/you/alpha", "alpha")
+        iid = self.add("twin", scope=twin)
+        self.core.handle({"action": "snooze", "id": iid})
+        out = self.run_bin("projects").stdout
+        self.assertIn("global: 1 open", out)
+        self.assertIn("github.com/me/alpha: 2 open, 1 due", out)
+        self.assertIn("github.com/you/alpha: 1 open, 0 due", out)
+        all_items = self.run_bin("list", "--all").stdout
+        for label in ("(github.com/you/alpha) twin", "(github.com/me/alpha) alpha task", "(global) buy milk"):
+            self.assertIn(label, all_items)
+        self.assertIn("projects", self.core.SCHEMA["parameters"]["properties"]["action"]["enum"])
+
+    def test_scoped_archive_search_including_closed_only_twins(self):
+        for scope, text in ((self.A, "my work"), (self.core.Scope("project", "github.com/you/alpha", "alpha"), "your work"),
+                            (self.core.GLOBAL, "shared work")):
+            iid = self.add(text, scope=scope)
+            self.core.handle({"action": "done", "id": iid})
+        search = {"action": "search", "query": "work"}
+        result = self.core.handle(search, scope=self.A)
+        self.assertIn("my work", result)
+        self.assertIn("shared work", result)
+        self.assertNotIn("your work", result)
+        self.assertNotIn("shared work", self.core.handle(search, scope=self.A, show_global=False))
+        self.assertIn("your work", self.core.handle({**search, "project": "all"}, scope=self.A))
+        self.assertIn("several projects", self.core.handle({**search, "project": "alpha"}))
+
+    def test_each_list_gets_a_turn_with_a_large_backlog(self):
+        for n in range(9):
+            self.add(f"global {n}")
+        self.add("next project task", when="+5h", scope=self.A)
+        text = self.core.due_now(scope=self.A)[0]
+        self.assertIn("(Alpha) next project task", text)
+        self.assertIn("(global) global 0", text)
+        self.assertEqual(text.count("- ["), 5)
+
+    def test_many_projects_keep_the_hook_small(self):
+        for n in range(50):
+            self.add("work", project=f"project-{n}")
+        self.core.configure(setting=lambda k: "80" if k == "max_tokens" else None)
+        for _ in range(2):
+            self.assertLessEqual(len(self.core.due_now()[0]), 320)
+            self.add("global task")
+
+    def test_a_hook_with_multiple_projects_never_assumes_the_process_folder(self):
+        self.fill()
+        env = {**self.env, "AGENDA_PROJECT": str(self.a)}
+        roots = [str(self.a), str(self.b)]
+        raw = json.dumps({"workspace_roots": roots})
+        out = self.run_bin("hook", "cursor", stdin=raw, env=env).stdout
+        self.assertIn("buy milk", out)
+        self.assertNotIn("alpha task", out)
+        self.assertNotIn("beta task", out)
+        env["AGENDA_SHOW_GLOBAL"] = "off"
+        self.assertEqual(json.loads(self.run_bin("hook", "cursor", stdin=raw, env=env).stdout), {})
+
+    def test_a_global_named_repo_still_has_its_own_list(self):
+        repo = self.core.Scope("project", "example.org/me/global", "global")
+        self.add("repo task", scope=repo)
+        self.add("personal task", project="global")
+        out = self.run_bin("list", "--all").stdout
+        self.assertIn("(example.org/me/global) repo task", out)
+        self.assertIn("(global) personal task", out)
+        self.assertNotIn("repo task", self.run_bin("list", "--global").stdout)
+
+    def test_relative_time_and_display_use_the_same_day(self):
+        zone = timezone(timedelta(hours=9))
+        now = datetime(2026, 2, 1, 22, 0, tzinfo=zone)
+        other = datetime(2026, 2, 1, 16, 0, tzinfo=timezone.utc)
+        self.assertEqual(self.core._rel(other, now), "tomorrow")
+
+    def test_mcp_multiple_projects_ask_for_cwd_without_guessing(self):
+        roots = self.roots(f"file://{self.a}", f"file://{self.b}")
+        out = self.rpc([self.INIT, self.READY, roots, self.tool(), self.tool(3, cwd=str(self.b))])
+        self.assertTrue(out[-2]["result"]["isError"])
+        self.assertIn("cwd", out[-2]["result"]["content"][0]["text"])
+        self.assertIn("to beta", out[-1]["result"]["content"][0]["text"])
+        self.assertEqual(len(self.items()), 1)
+        out = self.rpc([self.INIT, self.READY, self.roots(f"file://{self.a}", f"file://{self.a}/src"),
+                        self.tool(), {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}, self.tool(3)])
+        self.assertIn("to Alpha", out[-3]["result"]["content"][0]["text"])
+        self.assertTrue(out[-1]["result"]["isError"])
 
     def test_mcp_asks_the_client_for_its_roots(self):
         msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -815,8 +950,8 @@ class Projects(Store):
                 i["params"]["capabilities"] = caps
             r = self.run_bin("mcp", stdin=json.dumps(i) + "\n" + json.dumps(ask) + "\n", env=env)
             return json.loads(r.stdout.splitlines()[-1])["result"]["tools"][0]["description"]
-        self.assertIn("pass `project` = the absolute path", desc())  # started in the plugin folder, as Codex does
-        self.assertIn("here Alpha, and you see only", desc(env={**self.env, "AGENDA_PROJECT": str(self.a)}))
+        self.assertIn("pass `cwd` = the absolute path", desc())  # started in the plugin folder, as Codex does
+        self.assertIn("here Alpha, by default", desc(env={**self.env, "AGENDA_PROJECT": str(self.a)}))
         roots = desc(caps={"roots": {}})
         self.assertIn("don't pass `project`", roots)
         self.assertNotIn("absolute path", roots)
@@ -832,7 +967,7 @@ class Projects(Store):
         self.assertIn("pass `project`", r.stdout)
         self.assertFalse((self.dir / "open.json").exists())  # not quietly filed under personal
         self.assertIn("to Alpha", call({**self.ADD, "project": str(self.a)}).stdout)
-        self.assertIn("(personal)", call({**self.ADD, "project": "personal"}).stdout)
+        self.assertIn("(global)", call({**self.ADD, "project": "personal"}).stdout)
         iid = self.items()[0]["id"]
         self.assertIn("done", call({"action": "done", "id": iid}).stdout)  # ids need no project
 
@@ -1041,7 +1176,7 @@ class Projects(Store):
     def test_a_client_that_names_no_folder_is_told_to_pass_the_project(self):
         for reply in (self.roots(), self.roots("vscode-remote://ssh-remote+box/repo")):
             out = self.rpc([self.INIT, self.READY, reply, self.LIST, self.tool()], cwd=self.b)
-            self.assertIn("pass `project` = the absolute path", out[-2]["result"]["tools"][0]["description"])  # what its calls will need
+            self.assertIn("pass `cwd` = the absolute path", out[-2]["result"]["tools"][0]["description"])  # what its calls will need
             self.assertIn("pass `project`", out[-1]["result"]["content"][0]["text"])
         out = self.rpc([self.INIT, self.READY, self.LIST])  # not answered yet: the tool will know per call
         self.assertIn("don't pass `project`", out[-1]["result"]["tools"][0]["description"])
@@ -1371,6 +1506,15 @@ class Setup(SetupCase):
         self.assertEqual(d.returncode, 0, d.stdout)
         self.assertRegex(d.stdout, r"claude\s+wired")
         self.assertRegex(d.stdout, r"codex\s+wired")
+
+    def test_setup_discloses_global_visibility_and_a_temporary_path_is_a_warning(self):
+        clone = self.clone("temporary")
+        plan = self.agenda("setup", "--dry-run", "--agent", "claude", bin=clone / "bin/agenda")
+        self.assertIn("config show_global off", plan.stdout)
+        doctor = self.agenda("doctor", "--agent", "claude", bin=clone / "bin/agenda")
+        self.assertEqual(doctor.returncode, 0, doctor.stdout)
+        if str(clone).startswith("/tmp/"):
+            self.assertIn("warning: this copy lives in", doctor.stdout)
 
     def test_setup_twice_adds_nothing_twice(self):
         self.write(".claude/settings.json", {})

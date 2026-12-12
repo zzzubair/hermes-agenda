@@ -19,7 +19,8 @@ def _load(name):
 core = _load("agenda")
 HermesAlarms = _load("hermes_alarms").HermesAlarms
 SCHEMA = core.SCHEMA
-handle = core.handle
+client = _load("client").Client(core)
+handle = client.handle
 
 _CTX = None  # PluginContext, set in register(); settings come only through it
 
@@ -70,7 +71,7 @@ def on_pre_llm_call(**kw):
         sid = str(kw.get("session_id") or "")
         if not sid or kw.get("parent_session_id"):
             return None  # subagent turns get nothing
-        text, _ = core.due_now(sid, first_turn=bool(kw.get("is_first_turn")))
+        text, _ = client.due_now(sid, first_turn=bool(kw.get("is_first_turn")))
         return {"context": text} if text else None
     except Exception:
         return None
