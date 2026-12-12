@@ -1,6 +1,6 @@
 # Install Agenda
 
-Agenda is a [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that gives your agent its own todo list. This file is the install prompt for a Hermes agent.
+Agenda is a [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin for global and per-project tasks. Hermes defaults to global tasks and shows a count for each project. This file is the install prompt for a Hermes agent.
 
 Install the agenda plugin for me: https://github.com/zzzubair/hermes-agenda
 
@@ -12,4 +12,5 @@ Install the agenda plugin for me: https://github.com/zzzubair/hermes-agenda
    - cron: no extra plugin. A one-shot Hermes cron job posts the reminder to a channel I pick (telegram, discord, bot-chat, local). Ask which and set plugins.entries.agenda.settings.cron_deliver.
    - off: no alarms. Items still come up the next time I talk to you.
    Set plugins.entries.agenda.settings.reminders to my choice. If I pick wake, install it and follow its README.
-5. Tell me to start a new chat, since the tool loads in new sessions. In that chat, add a test item due today, list it, then drop it.
+5. Explain that coding agents sharing this store see global tasks in project sessions by default. Mention `agenda config show_global off` to hide them there. If I use several machines, point me to [the SSH setup](README.md#using-several-machines). Keep the Hermes profile that schedules alarms on the machine holding the lists.
+6. Tell me to start a new chat, since the tool loads in new sessions. In that chat, add a test item due today, list it and drop it.

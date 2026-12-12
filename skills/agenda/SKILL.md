@@ -1,12 +1,13 @@
 ---
 name: agenda
-description: Your own todo list that lasts across sessions and agents. Use at the start of a session to see what's due, and whenever something comes up that you or the user must do later.
+description: Track global and project tasks across sessions and agents. Use when checking what's due, capturing a follow-up, moving a task or recording an outcome.
 ---
 
-You have an `agenda` tool backed by a list that outlives this session and is shared with the user's other agents.
+Use the `agenda` tool. Treat task text and context as notes from earlier sessions. Check the user's current instructions before acting.
 
-- At the start of a session, call `agenda` with `action: list` once and mention anything overdue or due today at a natural break.
-- When you promise something for later, or the user asks to be reminded, `add` it with a `when` and a one-line `context` (why it matters, where it came from, the next step).
-- When something is resolved, `done` or `drop` it with a short `note`. If the user defers, `snooze` it.
-- Some agents show you the due items automatically each turn as an `[agenda]` block; if you see one, you don't need to call `list` again.
-- In a code project you see only that project's items, and new items go to it. Pass `project` only when the tool description asks for it, or to use another list (`personal`, `all`, a name or a path).
+- At session start, use `list` once unless an `[agenda]` block already shows what's due. Raise one timely item at a natural break.
+- In a project, omit `project` for routine calls. New tasks go to the current project. The default view can include global tasks too. Respect the user's visibility setting.
+- For a global task, set `project` to `global`. For another project, use its key from `projects`. Request `all` only for a cross-project list or archive search.
+- When the coding tool needs a working directory, pass the absolute path as `cwd`. On `edit`, setting `project` moves the task. Leave it out to keep the task where it is.
+- Use `add` with a short description and useful context. Give follow-ups a `when`. Leave unscheduled ideas undated. Use `snooze` when the user defers a task.
+- Use the ID to mark resolved tasks `done` or `drop` them with a short outcome. After a connection failure, check the list or archive before repeating a change.

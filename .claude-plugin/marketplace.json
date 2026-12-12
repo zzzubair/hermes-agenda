@@ -7,10 +7,10 @@
     {
       "name": "agenda",
       "source": "./",
-      "description": "The agent's own todo list, shared across agents."
+      "description": "Global and per-project tasks shared across agents, with due reminders, a searchable archive and optional multi-machine access over SSH."
     }
   ],
   "metadata": {
-    "description": "Agenda: the agent's own todo list, shared across agents."
+    "description": "Global and per-project tasks shared across agents, with due reminders, a searchable archive and optional multi-machine access over SSH."
   }
 }

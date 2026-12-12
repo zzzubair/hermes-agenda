@@ -5,8 +5,8 @@ Each agent is wired the native way: through its own CLI where it has one (plugin
 otherwise by adding one entry to its user config file. Nothing else in those files changes: entries
 are recognised by their command (`.../bin/agenda hook ...` or `.../bin/agenda mcp`), a file is backed
 up before its first change, and a file that isn't plain JSON is left alone with a note. Everything is
-user-level, so one setup covers every project; the hooks pass the working directory, so each project
-still sees only its own list. Re-run setup after moving the clone; `git pull` is enough otherwise.
+user-level, so one setup covers every project. Hooks pass the working directory for the project
+view. Re-run setup after moving the clone. Use `agenda update` to refresh installed copies.
 Stdlib only.
 """
 import contextlib, json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
@@ -1757,6 +1757,8 @@ def setup(agents=None, yes=False, dry_run=False):
         print(f"agenda setup: unknown agent(s) {', '.join(bad)}; known: {', '.join(a.id for a in AGENTS)}")
         return 2
     print(f"agenda setup: wiring {_short(BIN)} into the agents on this machine")
+    print("  Project sessions include global tasks (formerly personal) by default. "
+          "To hide them, run `agenda config show_global off` before starting a session.")
     if _where_warning():
         print(_where_warning())
     if not chosen:
@@ -1793,8 +1795,7 @@ def doctor(agents=None):
     problems = 0
     print(f"agenda doctor: {_short(BIN)}")
     if _where_warning():
-        print(_where_warning())
-        problems += 1
+        print(_where_warning())  # advisory: running setup here again cannot fix the location
     for a in chosen:
         state, detail = _check(a)
         problems += state in ("partial", "problem")
