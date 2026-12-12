@@ -974,7 +974,9 @@ def handle(args, scope=None, *, show_global=True, project_scope=None, **_):
 def _handle(args, scope, show_global, project_scope):
     a = args["action"]
     if scope == UNKNOWN:  # better a clear error than an item filed where nobody looks
-        if a in ("list", "add", "search") and args.get("project") in (None, "."):
+        needs_default = a in ("list", "add", "search") and not args.get("project")
+        wants_current = a in ("list", "add", "search", "edit") and args.get("project") == "."
+        if needs_default or wants_current:
             return ("error: this agent doesn't tell agenda which project you're in; pass `cwd` with the absolute "
                     "path of your working directory, or pass `project` to select a list (e.g. global)")
         scope = GLOBAL

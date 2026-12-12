@@ -915,6 +915,18 @@ class Projects(Store):
         other = datetime(2026, 2, 1, 16, 0, tzinfo=timezone.utc)
         self.assertEqual(self.core._rel(other, now), "tomorrow")
 
+    def test_mcp_edit_cannot_move_a_task_to_an_unknown_current_project(self):
+        iid = self.add("leave here", scope=self.A)
+        roots = self.roots(f"file://{self.a}", f"file://{self.b}")
+        env = {**self.env, "AGENDA_PROJECT": str(Path.home())}
+        out = self.rpc([self.INIT, self.READY, roots, self.tool(action="edit", id=iid, project=".")], env=env)
+        self.assertTrue(out[-1]["result"]["isError"])
+        self.assertIn("cwd", out[-1]["result"]["content"][0]["text"])
+        self.assertEqual(self.items()[0]["project"], self.A.key)
+        result = self.run_bin("call", json.dumps({"action": "edit", "id": iid, "text": "still here"}))
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.items()[0]["project"], self.A.key)
+
     def test_mcp_multiple_projects_ask_for_cwd_without_guessing(self):
         roots = self.roots(f"file://{self.a}", f"file://{self.b}")
         out = self.rpc([self.INIT, self.READY, roots, self.tool(), self.tool(3, cwd=str(self.b))])

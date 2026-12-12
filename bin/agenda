@@ -82,8 +82,10 @@ def _where(d=None, state=None, typed=False):
     if _dir(d):
         return core.project_of(_dir(d))
     env = _dir(os.environ.get("AGENDA_PROJECT"))
-    if env and not (root and core.project_of(env) == core.GLOBAL):  # a home folder there doesn't outvote a real root
-        return core.project_of(env)
+    if env:
+        project = core.project_of(env)
+        if project != core.GLOBAL or "root" not in (state or {}):
+            return project  # a default home folder never overrides an ambiguous workspace
     if root:
         return core.project_of(root)
     if state and "root" in state:
